@@ -8,11 +8,15 @@ import { round2, analytics } from '../helpers';
 import * as NotificationService from './notifications';
 import { WalletService, withLocks, walletLockKey } from './wallet';
 import { PromoService, promoLockKey } from './promos';
+import * as ArtivaPro from './artivaPro';
+import { GuaranteeService } from './guarantee';
 
 /**
  * Funding model (promo + wallet):
- * - Gross escrow obligation is always jobValue + ₦500 fee (`amount`, legacy
- *   naira field). Artisan payout math is unchanged by funding source.
+ * - Gross escrow obligation is jobValue + ₦500 fee + guarantee levy when
+ *   the guarantee fund is enabled (`amount`, legacy naira field; levy is 0
+ *   and no line exists while GUARANTEE_LEVY_PERCENT is unset/0). Artisan
+ *   payout math is unchanged by funding source or by the levy.
  * - Client funds it with cash (Paystack) + wallet credits + a platform-funded
  *   promo discount: cashDue = gross − promoDiscount − walletApplied >= 0.
  * - Wallet funds are reserved at checkout init and debited only when payment
@@ -25,7 +29,12 @@ import { PromoService, promoLockKey } from './promos';
  */
 
 const PLATFORM_MATCH_FEE = 500; // ₦500 flat platform fee (preserved)
-const COMMISSION_RATE = 0.10;   // 10% of job value (existing logic, preserved)
+const COMMISSION_RATE = 0.10;   // 10% of job value for Free artisans (preserved)
+// Artiva Pro artisans pay a lower commission (default 7%, env
+// ARTIVA_PRO_COMMISSION_PERCENT) while Pro is active/in grace. The rate
+// that applies to a job is SNAPSHOTTED onto the payment at payment
+// confirmation (commissionPercent/commissionPlan), so later plan changes
+// never alter held or settled jobs. See docs/ARTIVA_PRO.md.
 const HELD_STATES = ['HELD', 'DISBURSED_PARTIAL']; // legacy partial-disbursement marker counts as held
 
 const now = () => fb.FieldValue.serverTimestamp();
@@ -36,10 +45,17 @@ export const EscrowService: Record<string, any> = {
   COMMISSION_RATE,
   HELD_STATES,
 
-  calculateBreakdown(jobValue: any, { promoDiscountKobo = 0, walletAppliedKobo = 0 }: any = {}) {
+  calculateBreakdown(jobValue: any, { promoDiscountKobo = 0, walletAppliedKobo = 0, commissionPercent = null, guarantee = null }: any = {}) {
     const value = round2(jobValue);
-    const commission = round2(value * COMMISSION_RATE);
-    const total = round2(value + PLATFORM_MATCH_FEE);
+    const percent = commissionPercent === null || commissionPercent === undefined
+      ? ArtivaPro.FREE_COMMISSION_PERCENT
+      : Number(commissionPercent);
+    const jobValueKoboExact = Math.round(value * 100);
+    const commissionKoboExact = Math.round((jobValueKoboExact * percent) / 100);
+    const commission = commissionKoboExact / 100;
+    // Guarantee levy snapshot (client line item; 0 while the fund is off).
+    const guaranteeLevyKobo = Math.max(Math.round(Number(guarantee?.guaranteeLevyKobo) || 0), 0);
+    const total = round2(value + PLATFORM_MATCH_FEE + guaranteeLevyKobo / 100);
     const grossTotalKobo = Math.round(total * 100);
     const promo = Math.min(Math.max(Math.round(promoDiscountKobo) || 0, 0), grossTotalKobo);
     const wallet = Math.min(Math.max(Math.round(walletAppliedKobo) || 0, 0), grossTotalKobo - promo);
@@ -49,6 +65,12 @@ export const EscrowService: Record<string, any> = {
       jobValueKobo: Math.round(value * 100),
       platformFee: PLATFORM_MATCH_FEE,
       platformFeeKobo: PLATFORM_MATCH_FEE * 100,
+      guaranteeActive: guaranteeLevyKobo > 0,
+      guaranteeLevy: round2(guaranteeLevyKobo / 100),
+      guaranteeLevyKobo,
+      guaranteeLevyPercent: guaranteeLevyKobo > 0 ? Number(guarantee?.guaranteeLevyPercent || 0) : 0,
+      guaranteeCapKobo: guaranteeLevyKobo > 0 ? Math.max(Number(guarantee?.guaranteeCapKobo || 0), 0) : 0,
+      guaranteeWindowDays: guaranteeLevyKobo > 0 ? Math.max(Number(guarantee?.guaranteeWindowDays || 0), 0) : 0,
       total,
       totalInKobo: grossTotalKobo,
       grossTotalKobo,
@@ -59,8 +81,38 @@ export const EscrowService: Record<string, any> = {
       cashDueKobo,
       cashDue: round2(cashDueKobo / 100),
       commission,
-      commissionKobo: Math.round(commission * 100),
-      artisanLabor: round2(value - commission),
+      commissionKobo: commissionKoboExact,
+      commissionPercent: percent,
+      commissionRate: percent / 100,
+      artisanLabor: (jobValueKoboExact - commissionKoboExact) / 100,
+      artisanLaborKobo: jobValueKoboExact - commissionKoboExact,
+    };
+  },
+
+  /**
+   * Breakdown from a stored payment's commission snapshot. Held/settled
+   * jobs always settle at the rate frozen at payment confirmation, even
+   * if the artisan has since upgraded, downgraded or been revoked.
+   * Legacy payments without a snapshot keep the stored commission, else
+   * the Free 10% they were created under.
+   */
+  breakdownForPayment(payment: DocData) {
+    const jobValue = Number(payment.jobValue || 0);
+    let percent = payment.commissionPercent ?? payment.breakdown?.commissionPercent;
+    if (percent === undefined || percent === null) {
+      const storedCommission = payment.commission ?? payment.breakdown?.commission;
+      percent = jobValue > 0 && storedCommission !== undefined && storedCommission !== null
+        ? Math.round(((Number(storedCommission) / jobValue) * 100) * 10000) / 10000
+        : ArtivaPro.FREE_COMMISSION_PERCENT;
+    }
+    const breakdown = this.calculateBreakdown(jobValue, {
+      commissionPercent: percent,
+      guarantee: GuaranteeService.snapshotOfPayment(payment),
+    });
+    return {
+      ...breakdown,
+      commissionPlan: payment.commissionPlan || payment.breakdown?.commissionPlan
+        || (percent < ArtivaPro.FREE_COMMISSION_PERCENT ? 'pro' : 'free'),
     };
   },
 
@@ -73,7 +125,8 @@ export const EscrowService: Record<string, any> = {
     const cashDueKobo = payment.cashDueKobo === undefined || payment.cashDueKobo === null
       ? Math.max(grossTotalKobo - promoDiscountKobo - walletAppliedKobo, 0)
       : Number(payment.cashDueKobo);
-    return { grossTotalKobo, promoDiscountKobo, walletAppliedKobo, cashDueKobo };
+    const guaranteeLevyKobo = Math.max(Number(payment.guaranteeLevyKobo || 0), 0);
+    return { grossTotalKobo, promoDiscountKobo, walletAppliedKobo, cashDueKobo, guaranteeLevyKobo };
   },
 
   /**
@@ -83,11 +136,17 @@ export const EscrowService: Record<string, any> = {
    * - split outcome: client share is unchanged by promo (platform absorbs
    *   the discount); wallet portion is re-credited first, rest cash.
    */
-  refundAllocation(payment: DocData, { outcome = 'refund', clientAmountKobo = null, disbursedKobo = 0 }: any = {}) {
+  refundAllocation(payment: DocData, { outcome = 'refund', clientAmountKobo = null, disbursedKobo = 0, guaranteeLevyRetainedKobo = 0 }: any = {}) {
     const funding = this.fundingOf(payment);
+    // Full refund returns the guarantee levy too, unless a claim was made
+    // (caller passes the retained levy; it then stays in the fund). Split
+    // keeps the levy in the fund: the job completes and stays claimable.
+    const retainedKobo = Math.min(
+      Math.max(Number(guaranteeLevyRetainedKobo) || 0, 0), funding.guaranteeLevyKobo,
+    );
     const entitlementKobo = outcome === 'split'
       ? Math.max(Number(clientAmountKobo || 0), 0)
-      : Math.max(funding.grossTotalKobo - disbursedKobo - funding.promoDiscountKobo, 0);
+      : Math.max(funding.grossTotalKobo - disbursedKobo - funding.promoDiscountKobo - retainedKobo, 0);
     const walletRefundKobo = Math.min(funding.walletAppliedKobo, entitlementKobo);
     const cashRefundKobo = entitlementKobo - walletRefundKobo;
     return {
@@ -95,6 +154,9 @@ export const EscrowService: Record<string, any> = {
       walletRefundKobo,
       cashRefundKobo,
       promoExtinguishedKobo: outcome === 'split' ? 0 : funding.promoDiscountKobo,
+      guaranteeLevyKobo: funding.guaranteeLevyKobo,
+      guaranteeLevyRetainedKobo: outcome === 'split' ? funding.guaranteeLevyKobo : retainedKobo,
+      guaranteeLevyRefundedKobo: outcome === 'split' ? 0 : funding.guaranteeLevyKobo - retainedKobo,
     };
   },
 
@@ -136,7 +198,10 @@ export const EscrowService: Record<string, any> = {
    */
   async previewCheckout({ matchId, jobId, clientUid, promoCode, walletAmountKobo, useWallet }: any) {
     const { jobId: resolvedJobId, job, jobValue } = await this._loadPayableJob({ matchId, jobId, clientUid });
-    const base = this.calculateBreakdown(jobValue);
+    // Provisional: the binding rate is snapshotted at payment confirmation.
+    const terms = await ArtivaPro.commissionForArtisan(job.artisanId);
+    const guarantee = GuaranteeService.snapshotFor(Math.round(jobValue * 100));
+    const base = this.calculateBreakdown(jobValue, { commissionPercent: terms.commissionPercent, guarantee });
     let promo = null;
     let promoDiscountKobo = 0;
     if (promoCode) {
@@ -169,9 +234,10 @@ export const EscrowService: Record<string, any> = {
     } else if (useWallet) {
       walletAppliedKobo = Math.min(wallet.available_kobo, dueAfterPromo);
     }
-    const breakdown = this.calculateBreakdown(jobValue, { promoDiscountKobo, walletAppliedKobo });
+    const breakdown = { ...this.calculateBreakdown(jobValue, { promoDiscountKobo, walletAppliedKobo, commissionPercent: terms.commissionPercent, guarantee }), commissionPlan: terms.plan };
     return {
       job_id: resolvedJobId,
+      guarantee: GuaranteeService.publicState(),
       breakdown,
       promo,
       wallet: {
@@ -200,7 +266,11 @@ export const EscrowService: Record<string, any> = {
       const loaded = await this._loadPayableJob({ matchId, jobId, clientUid });
       jobId = loaded.jobId;
       const { jobRef, job, jobValue } = loaded;
-      const base = this.calculateBreakdown(jobValue);
+      const terms = await ArtivaPro.commissionForArtisan(job.artisanId);
+      // Levy snapshot is frozen here: it is part of the amount charged, so
+      // confirmation must settle on exactly these terms even if env changes.
+      const guarantee = GuaranteeService.snapshotFor(Math.round(jobValue * 100));
+      const base = this.calculateBreakdown(jobValue, { commissionPercent: terms.commissionPercent, guarantee });
 
       // Validate promo + wallet before creating anything.
       let promoDiscountKobo = 0;
@@ -230,7 +300,7 @@ export const EscrowService: Record<string, any> = {
         const wallet = await WalletService.getWallet(clientUid);
         walletAppliedKobo = Math.min(wallet.available_kobo, dueAfterPromo);
       }
-      const breakdown = this.calculateBreakdown(jobValue, { promoDiscountKobo, walletAppliedKobo });
+      const breakdown = { ...this.calculateBreakdown(jobValue, { promoDiscountKobo, walletAppliedKobo, commissionPercent: terms.commissionPercent, guarantee }), commissionPlan: terms.plan };
       if (breakdown.cashDueKobo > 0
         && (!email || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email))) {
         throw new ApiError(400, 'An email address is required for the payment receipt.', 'EMAIL_REQUIRED');
@@ -261,9 +331,20 @@ export const EscrowService: Record<string, any> = {
         clientId: clientUid, artisanId: job.artisanId,
         jobValue: breakdown.jobValue, platformFee: breakdown.platformFee,
         commission: breakdown.commission, artisanLabor: breakdown.artisanLabor,
-        // `amount` stays the gross escrow obligation (jobValue + fee) for
-        // legacy readers; cash actually charged is cashDueKobo.
+        // Provisional until confirmation snapshots the binding rate.
+        commissionPercent: breakdown.commissionPercent,
+        commissionPlan: breakdown.commissionPlan,
+        commissionSnapshotAt: null,
+        // `amount` stays the gross escrow obligation (jobValue + fee +
+        // guarantee levy when active) for legacy readers; cash actually
+        // charged is cashDueKobo.
         amount: breakdown.total, currency: 'NGN',
+        guaranteeActive: breakdown.guaranteeActive,
+        guaranteeLevyKobo: breakdown.guaranteeLevyKobo,
+        guaranteeLevyPercent: breakdown.guaranteeLevyPercent,
+        guaranteeCapKobo: breakdown.guaranteeCapKobo,
+        guaranteeWindowDays: breakdown.guaranteeWindowDays,
+        guaranteeSnapshotAt: breakdown.guaranteeActive ? new Date().toISOString() : null,
         grossTotalKobo: breakdown.grossTotalKobo,
         promoCode: normalizedPromoCode,
         promoDiscountKobo,
@@ -388,12 +469,33 @@ export const EscrowService: Record<string, any> = {
       const walletReservation = funding.walletAppliedKobo > 0
         ? await WalletService.loadReservationForTx(tx, reference)
         : null;
+      // Commission snapshot: the artisan's plan at THIS confirmation
+      // moment freezes the rate for this job forever (release, dispute,
+      // earnings and analytics all read the snapshot, never the live plan).
+      const subSnap = payment.artisanId
+        ? await tx.get(fb.db.collection('proSubscriptions').doc(payment.artisanId))
+        : null;
+      const terms = ArtivaPro.commissionTermsForSubscription(
+        subSnap && subSnap.exists ? subSnap.data() : null,
+      );
+      const snapshot = {
+        ...this.calculateBreakdown(payment.jobValue, {
+          promoDiscountKobo: funding.promoDiscountKobo,
+          walletAppliedKobo: funding.walletAppliedKobo,
+          commissionPercent: terms.commissionPercent,
+          guarantee: GuaranteeService.snapshotOfPayment(payment),
+        }),
+        commissionPlan: terms.plan,
+      };
       if (funding.walletAppliedKobo > 0 && !walletReservation) {
         throw new ApiError(409, 'Wallet reservation is missing; this checkout cannot be funded from wallet.', 'WALLET_RESERVATION_MISSING');
       }
       // Claim/debit first: if either throws, nothing in this tx commits.
       PromoService.applyClaimInTx(tx, promoClaim, payment);
       WalletService.applyConfirmInTx(tx, walletReservation, reference);
+      // Credit the guarantee levy to the fund ledger in the same tx
+      // (deterministic entry id; replay cannot double-credit).
+      GuaranteeService.applyLevyInTx(tx, { reference, ...payment });
 
       const noResponseDeadline = require('./scheduling').noResponseDeadlineFor(job);
       tx.update(payRef, {
@@ -401,13 +503,31 @@ export const EscrowService: Record<string, any> = {
         cashPaidKobo,
         paidAt: now(), updatedAt: now(),
         paystackTransactionId: paystackTransactionId || null,
+        commission: snapshot.commission,
+        commissionKobo: snapshot.commissionKobo,
+        commissionPercent: snapshot.commissionPercent,
+        commissionPlan: snapshot.commissionPlan,
+        commissionSnapshotAt: now(),
+        artisanLabor: snapshot.artisanLabor,
+        breakdown: snapshot,
       });
       tx.update(jobRef, {
         escrowStatus: 'HELD', escrow_status: 'HELD', status: 'matched',
         paymentReference: reference, noResponseDeadline, updatedAt: now(),
+        commissionPercent: snapshot.commissionPercent,
+        commissionPlan: snapshot.commissionPlan,
+        guaranteeLevyKobo: snapshot.guaranteeLevyKobo,
+        guaranteeLevyPercent: snapshot.guaranteeLevyPercent,
+        guaranteeCapKobo: snapshot.guaranteeCapKobo,
+        guaranteeWindowDays: snapshot.guaranteeWindowDays,
       });
       transitioned = true;
-      result = { ...payment, status: 'paid', escrowStatus: 'HELD', cashPaidKobo };
+      result = {
+        ...payment, status: 'paid', escrowStatus: 'HELD', cashPaidKobo,
+        commission: snapshot.commission, commissionPercent: snapshot.commissionPercent,
+        commissionPlan: snapshot.commissionPlan, artisanLabor: snapshot.artisanLabor,
+        breakdown: snapshot,
+      };
     });
 
     if (transitioned) {
@@ -510,7 +630,7 @@ export const EscrowService: Record<string, any> = {
   },
 
   /**
-   * Release escrow to the artisan: held − proforma disbursed − ₦500 fee − 10% commission
+   * Release escrow to the artisan: held − proforma disbursed − ₦500 fee − snapshotted commission (10% Free / Pro rate)
    * (= jobValue − commission − disbursed, existing logic). Transactional claim
    * HELD→RELEASING→RELEASED with a deterministic transfer reference: pays exactly once.
    * actor: { uid, isAdmin } — client owner or admin. Job must be completed, unless
@@ -567,7 +687,7 @@ export const EscrowService: Record<string, any> = {
       if (j.status !== 'completed' && !completable) {
         throw new ApiError(409, `Job is ${j.status}; complete it before releasing escrow.`, 'JOB_NOT_COMPLETED');
       }
-      const breakdown = this.calculateBreakdown(p.jobValue);
+      const breakdown = this.breakdownForPayment(p);
       const artisanNetLabor = round2(breakdown.artisanLabor - disbursed);
       if (artisanNetLabor < 0) throw new ApiError(409, 'Proforma disbursements exceed the artisan payout.', 'DISBURSEMENT_EXCEEDS_ESCROW');
       const transferReference = `escrow_release_${jobId}`;
@@ -576,7 +696,10 @@ export const EscrowService: Record<string, any> = {
         commission: breakdown.commission, artisanNetLabor, supplierDisbursements: disbursed,
         proformaDisbursedTotal: disbursed, updatedAt: now(),
       });
-      claim = { payment: p, artisanNetLabor, commission: breakdown.commission, transferReference };
+      claim = {
+        payment: p, artisanNetLabor, commission: breakdown.commission, transferReference,
+        commissionPercent: breakdown.commissionPercent, commissionPlan: breakdown.commissionPlan,
+      };
     });
 
     if (claim.alreadyReleased) {
@@ -621,7 +744,7 @@ export const EscrowService: Record<string, any> = {
       message: `Escrow released: ₦${claim.artisanNetLabor} payout sent to your bank account.`,
     });
     Logger.info(`Escrow RELEASED for job ${jobId}: artisan ₦${claim.artisanNetLabor}, commission ₦${claim.commission}, disbursed ₦${disbursed}`);
-    return { success: true, escrowStatus: 'RELEASED', artisanNetLabor: claim.artisanNetLabor, commission: claim.commission, supplierDisbursements: disbursed, transferReference: claim.transferReference };
+    return { success: true, escrowStatus: 'RELEASED', artisanNetLabor: claim.artisanNetLabor, commission: claim.commission, commissionPercent: claim.commissionPercent, commissionPlan: claim.commissionPlan, supplierDisbursements: disbursed, transferReference: claim.transferReference };
   },
 
   /**
@@ -643,9 +766,15 @@ export const EscrowService: Record<string, any> = {
     const paySnap0 = await payRef.get();
     if (!paySnap0.exists) throw new ApiError(404, 'Payment document not found', 'PAYMENT_NOT_FOUND');
     const disbursed = await this.proformaDisbursed(jobId, paySnap0.data());
+    // Levy is refunded with the job only when no guarantee claim was made.
+    const claimMade = await GuaranteeService.hasClaimForJob(jobId);
     const allocation = this.refundAllocation(
       { reference: job.paymentReference, ...paySnap0.data() },
-      { outcome: 'refund', disbursedKobo: Math.round(disbursed * 100) },
+      {
+        outcome: 'refund', disbursedKobo: Math.round(disbursed * 100),
+        guaranteeLevyRetainedKobo: claimMade
+          ? Math.max(Number(paySnap0.data().guaranteeLevyKobo || 0), 0) : 0,
+      },
     );
 
     let claim: any = null;
@@ -693,6 +822,7 @@ export const EscrowService: Record<string, any> = {
           // Legacy all-cash payments omit amount (full-transaction refund);
           // mixed funding refunds the exact cash portion.
           amountInKobo: funding.promoDiscountKobo > 0 || funding.walletAppliedKobo > 0
+            || allocation.guaranteeLevyRetainedKobo > 0
             ? allocation.cashRefundKobo : undefined,
           merchantNote: `Artiva refund: ${reason} for job ${jobId}`,
         });
@@ -706,11 +836,16 @@ export const EscrowService: Record<string, any> = {
     }
 
     await fb.db.runTransaction(async (tx: any) => {
+      GuaranteeService.applyLevyRefundInTx(
+        tx, { reference: job.paymentReference, jobId }, allocation.guaranteeLevyRefundedKobo,
+      );
       tx.update(payRef, {
         status: 'refunded', escrowStatus: 'REFUNDED', refundReason: reason,
         refundCashKobo: allocation.cashRefundKobo,
         refundWalletKobo: allocation.walletRefundKobo,
         promoExtinguishedKobo: allocation.promoExtinguishedKobo,
+        guaranteeLevyRefundedKobo: allocation.guaranteeLevyRefundedKobo,
+        guaranteeLevyRetainedKobo: allocation.guaranteeLevyRetainedKobo,
         refundedAt: now(), updatedAt: now(),
       });
       tx.update(jobRef, { status: 'refunded', escrowStatus: 'REFUNDED', escrow_status: 'REFUNDED', refundReason: reason, noResponseDeadline: fb.FieldValue.delete(), updatedAt: now() });
@@ -729,6 +864,8 @@ export const EscrowService: Record<string, any> = {
       refund_cash_kobo: allocation.cashRefundKobo,
       refund_wallet_kobo: allocation.walletRefundKobo,
       promo_extinguished_kobo: allocation.promoExtinguishedKobo,
+      guarantee_levy_refunded_kobo: allocation.guaranteeLevyRefundedKobo,
+      guarantee_levy_retained_kobo: allocation.guaranteeLevyRetainedKobo,
     };
   },
 };

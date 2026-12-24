@@ -23,8 +23,9 @@ service firebase.storage {
       allow write: if false;
     }
 
-    // Ported Artiva private uploads (dispute evidence, ID documents,
-    // proforma invoices, portfolio photos): Admin SDK only, served through
+    // Ported Artiva private uploads (dispute/guarantee evidence, ID documents,
+    // proforma invoices, portfolio photos, chat voice notes, materials
+    // delivery proof): Admin SDK only, served through
     // authorized API routes / signed links. No direct client access.
     match /uploads/{allPaths=**} {
       allow read, write: if false;

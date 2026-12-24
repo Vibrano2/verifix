@@ -105,7 +105,7 @@ export function withAliases(collection: string, data: DocData | undefined, forWr
         job_value: jobValue,
         platform_match_fee: fee,
         total_charged: Number(out.amount ?? jobValue + fee),
-        artisan_net_labor: Math.round(jobValue * 0.9 * 100) / 100,
+        artisan_net_labor: Number(out.artisanLabor ?? (jobValue - Number(out.commission ?? jobValue * Number(out.commissionPercent ?? 10) / 100))),
       };
     }
     if (out.type === undefined) out.type = 'escrow';

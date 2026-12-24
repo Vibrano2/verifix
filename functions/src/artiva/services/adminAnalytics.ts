@@ -4,6 +4,10 @@ import { toIso } from '../helpers';
 import { normalizePayment } from './earnings';
 import * as Scheduling from './scheduling';
 import * as Trust from './trust';
+import * as ArtivaPro from './artivaPro';
+import * as Materials from './materials';
+import * as Guarantee from './guarantee';
+import * as Academy from './academy';
 
 /**
  * Admin analytics + operations queues.
@@ -22,7 +26,9 @@ import * as Trust from './trust';
  * Definitions:
  * - GMV: job value of payments actually paid in the period (paidAt),
  *   gross — a later refund does not remove it from GMV.
- * - Platform revenue: platform fee + commission actually kept minus the
+ * - Platform revenue: platform fee + commission actually kept (at each
+ *   job's snapshotted rate — Free 10% / Artiva Pro rate frozen at payment
+ *   confirmation) minus the
  *   platform-funded promo discount, counted when escrow settles RELEASED
  *   or SPLIT_SETTLED (can be negative on a heavily discounted job). Refunds
  *   return fee + commission and extinguish the promo, so refunded payments
@@ -225,6 +231,7 @@ function prepare(data: DocData): any {
       : null;
     return {
       ...n,
+      commissionPlan: p.commissionPlan || p.commission_plan || p.breakdown?.commissionPlan || null,
       raw: p,
       job,
       trade: job ? job.trade : 'Unknown',
@@ -330,7 +337,19 @@ function prepare(data: DocData): any {
     expiresAt: dateOf(l.expiresAt),
   }));
 
-  return { jobs, payments, proformas, disputes, users, artisanProfiles, matches, quotes, notificationLog, walletLedger, walletLots };
+  const proPayments = (data.proPayments || []).map(({ id, data: p }: any) => ({
+    id,
+    artisanId: p.artisanId || null,
+    status: p.status || null,
+    amountKobo: Math.max(Number(p.amountKobo || 0), 0),
+    paidAt: dateOf(p.paidAt),
+  }));
+  const proSubscriptions = (data.proSubscriptions || []).map(({ id, data: sub }: any) => {
+    const eff = ArtivaPro.effectiveSubscription(sub);
+    return { id, status: eff.status, entitled: eff.entitled, source: sub.source || null };
+  });
+
+  return { jobs, payments, proformas, disputes, users, artisanProfiles, matches, quotes, notificationLog, walletLedger, walletLots, proPayments, proSubscriptions };
 }
 
 /* ---------------- Period metrics ---------------- */
@@ -358,6 +377,8 @@ function computePeriod(prep: any, start: any, end: any): any {
     walletRedeemedKobo: 0, walletRedeemedCount: 0,
     walletExpiredKobo: 0, walletExpiredCount: 0,
     walletRefundCreditsKobo: 0, walletRefundCreditsCount: 0,
+    proRevenueKobo: 0, proPaymentCount: 0,
+    proCommissionKobo: 0, freeCommissionKobo: 0,
   };
 
   for (const p of prep.payments) {
@@ -383,10 +404,22 @@ function computePeriod(prep: any, start: any, end: any): any {
       }
       m.payoutsKobo += p.earnedKobo;
       m.payoutCount += 1;
+      // Commission split by the plan snapshotted on each settled job.
+      if (p.commissionPlan === 'pro') m.proCommissionKobo += p.commissionKobo;
+      else m.freeCommissionKobo += p.commissionKobo;
     }
     if (p.clientRefundKobo > 0 && inRange(p.refundDate, start, end)) {
       m.refundsKobo += p.clientRefundKobo;
       m.refundCount += 1;
+    }
+  }
+
+  // Artiva Pro revenue: subscription payments actually paid only —
+  // comped admin grants create no proPayments row and add no revenue.
+  for (const p of prep.proPayments || []) {
+    if (p.status === 'paid' && inRange(p.paidAt, start, end)) {
+      m.proRevenueKobo += p.amountKobo;
+      m.proPaymentCount += 1;
     }
   }
 
@@ -715,11 +748,35 @@ async function getAnalytics(query: any = {}, now: any = new Date()): Promise<Doc
   const range = parseRange(query, now);
   const { data, truncated } = await loadCollections([
     'jobs', 'payments', 'proformas', 'disputes', 'users', 'artisanProfiles', 'matches', 'quotes', 'walletLedger', 'walletLots',
+    'proPayments', 'proSubscriptions', 'materialsOrders',
+    'guaranteeFundLedger', 'guaranteeClaims',
+    'academyModules', 'academyProgress', 'academyAttempts',
   ]);
   const prep = prepare(data);
   const cur = computePeriod(prep, range.start, range.end);
   const prev = computePeriod(prep, range.previous.start, range.previous.end);
   const current = currentSnapshot(prep);
+  const materialsCur = Materials.summarizeMaterials(
+    data.materialsOrders || [], { start: range.start, end: range.end },
+  );
+  const materialsPrev = Materials.summarizeMaterials(
+    data.materialsOrders || [], { start: range.previous.start, end: range.previous.end },
+  );
+  const guaranteeLedger = (data.guaranteeFundLedger || []).map(({ id, data: e }: any) => ({ id, ...e }));
+  const guaranteeClaims = (data.guaranteeClaims || []).map(({ id, data: c }: any) => ({ id, ...c }));
+  const guaranteePayments = (data.payments || []).map(({ data: pay }: any) => pay);
+  const guaranteeCur = Guarantee.summarize(
+    guaranteeLedger, guaranteeClaims, guaranteePayments,
+    { start: range.start, end: range.end },
+  );
+  const guaranteePrev = Guarantee.summarize(
+    guaranteeLedger, guaranteeClaims, guaranteePayments,
+    { start: range.previous.start, end: range.previous.end },
+  );
+  const academy = Academy.summarizeAcademy(
+    data.academyModules || [], data.academyProgress || [], data.academyAttempts || [],
+    { start: range.start, end: range.end },
+  );
 
   const avgJobValueKobo = cur.paidCount > 0 ? Math.round(cur.gmvKobo / cur.paidCount) : 0;
   const prevAvgJobValueKobo = prev.paidCount > 0 ? Math.round(prev.gmvKobo / prev.paidCount) : 0;
@@ -799,6 +856,59 @@ async function getAnalytics(query: any = {}, now: any = new Date()): Promise<Doc
       repeat_booking_rate: rateKpi(cur.rebookedPosted, cur.jobsPosted, prev.rebookedPosted, prev.jobsPosted),
       trust_tier_distribution: current.trust_tiers,
       trust_badge_counts: current.trust_badges,
+      artiva_pro: {
+        revenue: moneyKpi(cur.proRevenueKobo, prev.proRevenueKobo, cur.proPaymentCount),
+        subscriptions_entitled: (prep.proSubscriptions || []).filter((x: any) => x.entitled).length,
+        subscriptions_total: (prep.proSubscriptions || []).length,
+        subscriptions_by_status: (prep.proSubscriptions || []).reduce((acc: any, x: any) => {
+          acc[x.status] = (acc[x.status] || 0) + 1; return acc;
+        }, {}),
+        commission_from_pro_jobs: { kobo: cur.proCommissionKobo, naira: nairaOf(cur.proCommissionKobo) },
+        commission_from_free_jobs: { kobo: cur.freeCommissionKobo, naira: nairaOf(cur.freeCommissionKobo) },
+      },
+      materials: {
+        gmv: moneyKpi(materialsCur.gmv_kobo, materialsPrev.gmv_kobo, materialsCur.orders_paid),
+        orders_created: countKpi(materialsCur.orders_created, materialsPrev.orders_created),
+        orders_paid: countKpi(materialsCur.orders_paid, materialsPrev.orders_paid),
+        orders_completed: countKpi(materialsCur.orders_completed, materialsPrev.orders_completed),
+        refunds: moneyKpi(materialsCur.refund_kobo, materialsPrev.refund_kobo, materialsCur.refund_count),
+        refund_rate: materialsCur.refund_rate,
+        previous_refund_rate: materialsPrev.refund_rate,
+        avg_fulfilment_hours: materialsCur.avg_fulfilment_hours,
+        previous_avg_fulfilment_hours: materialsPrev.avg_fulfilment_hours,
+        delivered_count: materialsCur.delivered_count,
+        top_items: materialsCur.top_items,
+        top_suppliers: materialsCur.top_suppliers,
+        current: materialsCur.current,
+      },
+      guarantee: {
+        active: Guarantee.GuaranteeService.config().active,
+        fund_balance_current: { kobo: guaranteeCur.balance_kobo, naira: guaranteeCur.balance_naira },
+        levies_in: moneyKpi(guaranteeCur.levies_in_kobo, guaranteePrev.levies_in_kobo, guaranteeCur.levy_count),
+        levy_refunds: moneyKpi(guaranteeCur.levy_refunds_kobo, guaranteePrev.levy_refunds_kobo, guaranteeCur.levy_refund_count),
+        claims_paid: moneyKpi(guaranteeCur.claims_paid_kobo, guaranteePrev.claims_paid_kobo, guaranteeCur.claims_paid_count),
+        adjustments: moneyKpi(guaranteeCur.adjustments_kobo, guaranteePrev.adjustments_kobo, guaranteeCur.adjustment_count),
+        liability_current: { kobo: guaranteeCur.liability_kobo, naira: guaranteeCur.liability_naira },
+        open_claims: guaranteeCur.open_claims,
+        claims_created: countKpi(guaranteeCur.claims_created, guaranteePrev.claims_created),
+        claims_approved: guaranteeCur.claims_approved,
+        claims_rejected: guaranteeCur.claims_rejected,
+        levy_paid_jobs: guaranteeCur.levy_paid_jobs,
+        claim_rate: guaranteeCur.claim_rate,
+      },
+      academy: {
+        modules_published: academy.modules_published,
+        core_modules: academy.core_modules,
+        enrolled: academy.enrolled,
+        certified_current: academy.certified,
+        certification_rate: academy.certification_rate,
+        attempts: academy.attempts,
+        pass_rate: academy.pass_rate,
+        enrolled_in_period: academy.enrolled_in_period,
+        attempts_in_period: academy.attempts_in_period,
+        passes_in_period: academy.passes_in_period,
+        per_module: academy.per_module,
+      },
       referral_signups: countKpi(cur.referralSignups, prev.referralSignups),
       referral_qualified: countKpi(cur.referralQualified, prev.referralQualified),
     },
@@ -808,7 +918,8 @@ async function getAnalytics(query: any = {}, now: any = new Date()): Promise<Doc
     data_quality: dataQuality(prep, truncated),
     definitions: {
       gmv: 'Job value of payments paid in the period (gross; later refunds stay in GMV).',
-      platform_revenue: 'Platform fee + commission actually kept minus platform-funded promo discounts, counted when escrow settles released or split. Refunds return fee + commission and extinguish the promo, so they add no revenue.',
+      platform_revenue: 'Platform fee + commission actually kept minus platform-funded promo discounts, counted when escrow settles released or split. Commission is each job\'s snapshotted rate (Free 10% / Artiva Pro rate frozen at payment confirmation). Refunds return fee + commission and extinguish the promo, so they add no revenue. Artiva Pro subscription payments are reported separately under artiva_pro.revenue. Guarantee levies are fund money, never platform revenue.',
+      artiva_pro_revenue: 'Artiva Pro subscription payments actually paid in the period (integer kobo). Comped admin grants add no revenue.',
       promo_discounts: 'Promo discounts on jobs settled in the period (the amount deducted from platform revenue).',
       wallet_liability_current: 'Wallet credit outstanding now: unexpired available lots plus amounts reserved in open checkouts.',
       wallet_credits: 'Issued = admin grants + referral rewards; redeemed = wallet applied at checkout; expired = lots past expiry; refund credits = wallet portions re-credited on refunds.',
@@ -820,6 +931,12 @@ async function getAnalytics(query: any = {}, now: any = new Date()): Promise<Doc
       repeat_booking_rate: 'Share of jobs posted in the period that are rebookings of a completed job.',
       payment_outcome_amount: 'Total amount paid by clients for payments in that outcome.',
       disputes_rate: 'Disputes opened in the period per 100 payments paid in the period.',
+      materials_gmv: materialsCur.definitions.materials_gmv,
+      materials_refund_rate: materialsCur.definitions.materials_refund_rate,
+      materials_fulfilment: materialsCur.definitions.materials_fulfilment,
+      materials_held: materialsCur.definitions.materials_held,
+      academy: 'Artisan Academy: enrolled = artisans with any Academy progress; certified_current = artisans who have passed every currently published core module (computed, lapses when a new core module is published); pass_rate = passed quiz attempts / all attempts. Period figures use enrolment/attempt timestamps in the selected range.',
+      guarantee: 'Guarantee fund flows from the append-only guaranteeFundLedger (levies in when escrow funds, levy refunds on job refunds with no claim, claim payouts, admin adjustments). Fund balance is derived all-time and is not platform revenue; liability is open-claim exposure (approved-unpaid at approved amount, undecided at claimed amount); claim rate is all-time claims per levy-paid job. The levy is 0 and inactive until GUARANTEE_LEVY_PERCENT is set.',
     },
     // Legacy shape for the existing admin dashboard.
     users: current.users,
@@ -851,7 +968,7 @@ async function getOps(query: any = {}, now: any = new Date()): Promise<DocData> 
   const limit = Math.min(100, Math.max(1, Number.parseInt(query.limit, 10) || 50));
   const { data, truncated } = await loadCollections([
     'jobs', 'payments', 'proformas', 'disputes', 'artisanProfiles', 'quotes', 'notificationLog',
-    'safetyIncidents', 'safetyReports',
+    'safetyIncidents', 'safetyReports', 'materialsOrders', 'guaranteeClaims',
   ]);
   const prep = prepare(data);
   const paymentByJob = new Map();
@@ -1072,6 +1189,37 @@ async function getOps(query: any = {}, now: any = new Date()): Promise<DocData> 
       created_at: toIso(r.createdAt), age_hours: ageHours(dateOf(r.createdAt), now),
     }));
 
+  // Materials orders needing admin action: awaiting fulfilment steps or a
+  // stale refund. Awaiting client approval/payment is not admin-actionable
+  // until it has sat for a day.
+  const materialsOrders = (data.materialsOrders || [])
+    .map(({ id, data: o }: any) => ({ id, ...o }))
+    .filter((o: any) => ['paid', 'preparing', 'out_for_delivery', 'delivered', 'refunding'].includes(o.status)
+      || (['pending_approval', 'awaiting_payment'].includes(o.status)
+        && dateOf(o.createdAt) && now - dateOf(o.createdAt) > DAY_MS))
+    .sort((a: any, b: any) => (dateOf(a.createdAt) || now) - (dateOf(b.createdAt) || now))
+    .map((o: any) => ({
+      order_id: o.id, job_id: o.jobId, status: o.status,
+      client_id: o.clientId, artisan_id: o.artisanId,
+      total_kobo: Number(o.totalKobo || 0), total_naira: nairaOf(o.totalKobo || 0),
+      created_at: toIso(o.createdAt), paid_at: toIso(o.paidAt),
+      age_hours: ageHours(dateOf(o.paidAt) || dateOf(o.createdAt), now),
+      refund_error: o.refundError || null,
+    }));
+
+  const guaranteeClaims = (data.guaranteeClaims || [])
+    .map(({ id, data: c }: any) => ({ id, ...c }))
+    .filter((c: any) => ['open', 'under_review', 'approved', 'partially_approved'].includes(c.status))
+    .sort((a: any, b: any) => (dateOf(a.createdAt) || now) - (dateOf(b.createdAt) || now))
+    .map((c: any) => ({
+      claim_id: c.id, job_id: c.jobId, status: c.status, category: c.category,
+      client_id: c.clientId, artisan_id: c.artisanId,
+      claimed_kobo: Number(c.claimedAmountKobo || 0),
+      claimed_naira: nairaOf(c.claimedAmountKobo || 0),
+      approved_kobo: Number(c.decision?.approvedAmountKobo || 0),
+      created_at: toIso(c.createdAt), age_hours: ageHours(dateOf(c.createdAt), now),
+    }));
+
   const strip = (items: any) => items.map(({ _sort, ...item }: any) => item);
   const queues = {
     stuck_escrows: queue(strip(stuck), limit),
@@ -1083,6 +1231,8 @@ async function getOps(query: any = {}, now: any = new Date()): Promise<DocData> 
     quote_rounds_expiring_no_quotes: queue(quoteRoundsExpiring, limit),
     safety_incidents_open: queue(safetyIncidents, limit),
     safety_reports_open: queue(safetyReports, limit),
+    materials_orders: queue(materialsOrders, limit),
+    guarantee_claims: queue(guaranteeClaims, limit),
     failed_whatsapp: {
       ...queue(strip(failedWhatsappItems), limit),
       by_event: failedWhatsappByEvent,
@@ -1263,7 +1413,7 @@ async function exportCsv(query: any = {}, now: any = new Date()): Promise<DocDat
   };
 }
 
-export const AdminAnalyticsService = { getAnalytics, getOps, retryOps, exportCsv };
+export const AdminAnalyticsService = { getAnalytics, getOps, retryOps, exportCsv, parseRange };
 
 export {
   parseRange,

@@ -70,7 +70,14 @@ jobQuotesRouter.delete('/:id/quotes/mine', requireAuth, asyncHandler(async (req,
 
 /** Client accepts one quote: single winner, job matched at quoted price. */
 jobQuotesRouter.post('/:id/quotes/:quoteId/accept', requireAuth, asyncHandler(async (req, res) => {
-  const data = await Quotes.acceptQuote(req.params.id, req.params.quoteId, req.user.uid);
+  const data = await Quotes.acceptQuote(req.params.id, req.params.quoteId, req.user.uid, req.body || {});
+  if (data.approval_required) {
+    return res.status(202).json({
+      success: true,
+      message: 'This quote is over your organisation spend limit, so it needs owner/admin approval first. Nobody has been matched yet.',
+      data,
+    });
+  }
   return res.json({ success: true, message: 'Quote accepted; artisan matched at the quoted price', data });
 }));
 

@@ -15,6 +15,8 @@ import { WalletService } from '../services/wallet';
 import * as Catalogue from '../services/catalogue';
 import * as PublicProfiles from '../services/publicProfiles';
 import { serveUpload } from '../upload';
+import * as Materials from '../services/materials';
+import * as ArtivaPro from '../services/artivaPro';
 
 const now = () => fb.FieldValue.serverTimestamp();
 
@@ -34,6 +36,12 @@ router.get('/proforma/:id/invoice', adminOrSignedLink, asyncHandler(async (req, 
   const snap = await fb.db.collection('proformas').doc(req.params.id).get();
   if (!snap.exists) throw new ApiError(404, 'Proforma not found', 'PROFORMA_NOT_FOUND');
   return serveUpload(res, snap.data().invoice_document_path, ['proforma']);
+}));
+
+router.get('/materials/orders/:id/delivery-proof', adminOrSignedLink, asyncHandler(async (req, res) => {
+  const snap = await fb.db.collection('materialsOrders').doc(req.params.id).get();
+  if (!snap.exists) throw new ApiError(404, 'Materials order not found', 'ORDER_NOT_FOUND');
+  return serveUpload(res, snap.data().deliveryProofPath, ['materials-delivery']);
 }));
 
 router.use(requireAdmin);
@@ -375,6 +383,163 @@ router.post('/safety/users/:uid/suspend', asyncHandler(async (req, res) => {
 router.post('/safety/users/:uid/unsuspend', asyncHandler(async (req, res) => {
   const result = await Safety.adminUnsuspendUser(req.user.uid, req.params.uid, req.body || {});
   return res.json({ success: true, message: 'User unsuspended', data: result });
+}));
+
+/**
+ * Artiva Pro subscriptions (docs/ARTIVA_PRO.md): list with lifecycle
+ * counts, comped grant and revoke — both require a reason and are
+ * audit-logged (proAuditLog). Revoke/expiry never deletes artisan data.
+ */
+router.get('/pro-subscriptions', asyncHandler(async (req, res) => {
+  const data = await ArtivaPro.adminList(req.query);
+  return res.json({ success: true, count: data.subscriptions.length, data });
+}));
+
+router.post('/pro-subscriptions/:uid/grant', asyncHandler(async (req, res) => {
+  const result = await ArtivaPro.adminGrant(req.user.uid, req.params.uid, req.body || {});
+  return res.json({ success: true, message: 'Artiva Pro granted (comped).', data: result });
+}));
+
+router.post('/pro-subscriptions/:uid/revoke', asyncHandler(async (req, res) => {
+  const result = await ArtivaPro.adminRevoke(req.user.uid, req.params.uid, req.body || {});
+  return res.json({ success: true, message: 'Artiva Pro revoked; artisan is back on Free.', data: result });
+}));
+
+/**
+ * Materials + supplier orders (docs/MATERIALS.md): supplier/item catalogue
+ * CRUD (contact details private, admin only), inactive example seed, order
+ * fulfilment (admin contacts the supplier manually — no integration),
+ * manual payout recording (never an automatic payment), admin-decided
+ * partial refunds, and materials analytics.
+ */
+router.get('/materials/suppliers', asyncHandler(async (req, res) => {
+  const { suppliers, total } = await Materials.listSuppliers({
+    admin: true, city: req.query.city,
+    search: req.query.search || req.query.q,
+    limit: req.query.limit || 100, offset: req.query.offset,
+  });
+  return res.json({ success: true, count: suppliers.length, total, data: { suppliers } });
+}));
+
+router.post('/materials/suppliers', asyncHandler(async (req, res) => {
+  const supplier = await Materials.createSupplier(req.body || {}, req.user.uid);
+  return res.status(201).json({
+    success: true,
+    message: supplier.active ? 'Supplier created and live' : 'Supplier created as an inactive draft',
+    data: { supplier },
+  });
+}));
+
+router.patch('/materials/suppliers/:id', asyncHandler(async (req, res) => {
+  const supplier = await Materials.updateSupplier(req.params.id, req.body || {}, req.user.uid);
+  return res.json({ success: true, message: 'Supplier updated', data: { supplier } });
+}));
+
+router.delete('/materials/suppliers/:id', asyncHandler(async (req, res) => {
+  const result = await Materials.deleteSupplier(req.params.id);
+  return res.json({ success: true, message: 'Supplier deleted.', data: result });
+}));
+
+router.get('/materials/items', asyncHandler(async (req, res) => {
+  const { items, total } = await Materials.listItems({
+    admin: true,
+    search: req.query.search || req.query.q,
+    category: req.query.category, trade: req.query.trade,
+    supplierId: req.query.supplier_id || req.query.supplierId,
+    city: req.query.city,
+    stockStatus: req.query.stock_status || req.query.stockStatus,
+    sort: req.query.sort,
+    limit: req.query.limit || 100, offset: req.query.offset,
+  });
+  return res.json({ success: true, count: items.length, total, data: { items } });
+}));
+
+router.post('/materials/items', asyncHandler(async (req, res) => {
+  const item = await Materials.createItem(req.body || {}, req.user.uid);
+  return res.status(201).json({
+    success: true,
+    message: item.active ? 'Material item created and live' : 'Material item created as an inactive draft',
+    data: { item },
+  });
+}));
+
+router.patch('/materials/items/:id', asyncHandler(async (req, res) => {
+  const item = await Materials.updateItem(req.params.id, req.body || {}, req.user.uid);
+  return res.json({ success: true, message: 'Material item updated', data: { item } });
+}));
+
+router.delete('/materials/items/:id', asyncHandler(async (req, res) => {
+  const result = await Materials.deleteItem(req.params.id);
+  return res.json({
+    success: true,
+    message: 'Material item deleted. Existing orders keep their frozen price snapshot.',
+    data: result,
+  });
+}));
+
+router.post('/materials/seed-examples', asyncHandler(async (req, res) => {
+  const result = await Materials.seedExamples(req.user.uid);
+  return res.json({
+    success: true,
+    message: result.created.length
+      ? `${result.created.length} example draft(s) created inactive. Add real supplier contact details, review prices, then activate.`
+      : 'Example drafts already exist; nothing was overwritten.',
+    data: result,
+  });
+}));
+
+router.get('/materials/orders', asyncHandler(async (req, res) => {
+  const { orders, total } = await Materials.adminListOrders({
+    status: req.query.status,
+    search: req.query.search || req.query.q,
+    limit: req.query.limit, offset: req.query.offset,
+  });
+  return res.json({ success: true, count: orders.length, total, data: { orders } });
+}));
+
+router.get('/materials/orders/:id', asyncHandler(async (req, res) => {
+  const order = await Materials.adminGetOrder(req.params.id);
+  return res.json({ success: true, data: { order } });
+}));
+
+router.post('/materials/orders/:id/advance', asyncHandler(async (req, res) => {
+  const order = await Materials.advanceOrder(req.params.id, req.user.uid, req.body || {});
+  return res.json({ success: true, message: `Materials order moved to ${order.status}.`, data: { order } });
+}));
+
+router.post('/materials/orders/:id/confirm-delivery', asyncHandler(async (req, res) => {
+  const order = await Materials.confirmDelivery(req.params.id, req.user.uid, true, req.body || {});
+  return res.json({ success: true, message: 'Materials delivery confirmed.', data: { order } });
+}));
+
+router.post('/materials/orders/:id/payouts', asyncHandler(async (req, res) => {
+  const result = await Materials.recordPayout(req.params.id, req.user.uid, req.body || {});
+  return res.json({
+    success: true,
+    message: (result as any).already_recorded
+      ? 'That manual payout was already recorded; nothing was recorded twice.'
+      : 'Manual payout recorded. This records a transfer you made outside Artiva — no automatic payment was sent.',
+    data: result,
+  });
+}));
+
+router.post('/materials/orders/:id/cancel', asyncHandler(async (req, res) => {
+  const order = await Materials.cancelOrder(
+    req.params.id, { uid: req.user.uid, isAdmin: true }, req.body || {},
+  );
+  return res.json({ success: true, message: 'Materials order cancelled.', data: { order } });
+}));
+
+router.get('/materials/analytics', asyncHandler(async (req, res) => {
+  const range = AdminAnalyticsService.parseRange(req.query);
+  const data = await Materials.getAnalyticsSummary({ start: range.start, end: range.end });
+  return res.json({
+    success: true,
+    data: {
+      range: { from: range.from, to: range.to, timezone: 'Africa/Lagos' },
+      ...data,
+    },
+  });
 }));
 
 export default router;

@@ -131,6 +131,33 @@ service cloud.firestore {
     match /userBlocks/{docId} { allow read, write: if false; }
     match /jobLocations/{docId} { allow read, write: if false; }
     match /uploads/{docId} { allow read, write: if false; }
+    // Round-3 collections (API-only, deny-all like the rest).
+    match /supportTickets/{docId} { allow read, write: if false; }
+    match /supportMessages/{docId} { allow read, write: if false; }
+    match /supportAuditLog/{docId} { allow read, write: if false; }
+    match /helpArticles/{docId} { allow read, write: if false; }
+    match /proSubscriptions/{docId} { allow read, write: if false; }
+    match /proPayments/{docId} { allow read, write: if false; }
+    match /proAuditLog/{docId} { allow read, write: if false; }
+    match /proWebhookEvents/{docId} { allow read, write: if false; }
+    match /organizations/{docId} { allow read, write: if false; }
+    match /orgMembers/{docId} { allow read, write: if false; }
+    match /orgInvites/{docId} { allow read, write: if false; }
+    match /orgProperties/{docId} { allow read, write: if false; }
+    match /orgPreferredArtisans/{docId} { allow read, write: if false; }
+    match /orgApprovalRequests/{docId} { allow read, write: if false; }
+    match /orgAuditLog/{docId} { allow read, write: if false; }
+    match /materialSuppliers/{docId} { allow read, write: if false; }
+    match /materialItems/{docId} { allow read, write: if false; }
+    match /materialsOrders/{docId} { allow read, write: if false; }
+    match /materialsPayments/{docId} { allow read, write: if false; }
+    match /guaranteeClaims/{docId} { allow read, write: if false; }
+    match /guaranteeFundLedger/{docId} { allow read, write: if false; }
+    match /chatPreferences/{docId} { allow read, write: if false; }
+    match /academyModules/{docId} { allow read, write: if false; }
+    match /academyQuizQuestions/{docId} { allow read, write: if false; }
+    match /academyProgress/{docId} { allow read, write: if false; }
+    match /academyAttempts/{docId} { allow read, write: if false; }
 
     match /{document=**} {
       allow read, write: if false;

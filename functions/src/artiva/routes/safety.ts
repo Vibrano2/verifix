@@ -80,6 +80,7 @@ router.get('/reports', requireAuth, asyncHandler(async (req, res) => {
 router.post('/block', requireAuth, asyncHandler(async (req, res) => {
   const result = await Safety.blockUser(
     req.user.uid, req.body?.user_id ?? req.body?.blocked_id ?? req.body?.blockedId,
+    req.body || {},
   );
   return res.status(result.created ? 201 : 200).json({ success: true, data: result });
 }));

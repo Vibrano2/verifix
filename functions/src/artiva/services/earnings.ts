@@ -97,16 +97,20 @@ function normalizePayment(id: any, p: any, disbursedKoboFromProformas: any): any
     return { ...base, incomplete: true, incompleteReason: 'missing jobValue/amount' };
   }
 
-  const breakdown = EscrowService.calculateBreakdown(nairaOf(jobValueKobo));
+  // Snapshotted commission (Free 10% / Pro rate frozen at confirmation);
+  // legacy payments without a snapshot derive exactly as before.
+  const breakdown = EscrowService.breakdownForPayment(p);
 
+  const guaranteeLevyKobo = Math.max(Number(p.guaranteeLevyKobo || 0), 0);
   let platformFeeKobo: any = koboOf(p.platformFee);
   if (platformFeeKobo === null) {
-    platformFeeKobo = totalPaidKobo - jobValueKobo >= 0
-      ? totalPaidKobo - jobValueKobo
+    platformFeeKobo = totalPaidKobo - jobValueKobo - guaranteeLevyKobo >= 0
+      ? totalPaidKobo - jobValueKobo - guaranteeLevyKobo
       : koboOf(breakdown.platformFee);
     base.derivedFields.push('platformFee');
   }
-  let commissionKobo: any = koboOf(p.commission);
+  let commissionKobo: any = Number.isInteger(Number(p.commissionKobo)) && p.commissionKobo !== undefined && p.commissionKobo !== null
+    ? Number(p.commissionKobo) : koboOf(p.commission);
   if (commissionKobo === null) {
     commissionKobo = koboOf(breakdown.commission);
     base.derivedFields.push('commission');
@@ -190,12 +194,19 @@ function normalizePayment(id: any, p: any, disbursedKoboFromProformas: any): any
     totalPaidKobo,
     platformFeeKobo,
     commissionKobo,
+    commissionPercent: breakdown.commissionPercent,
+    commissionPlan: breakdown.commissionPlan,
     artisanLaborKobo,
     proformaDisbursedKobo,
     distributableKobo,
     promoDiscountKobo,
     promoCode: p.promoCode || null,
     walletAppliedKobo,
+    guaranteeLevyKobo,
+    guaranteeLevyPercent: Number(p.guaranteeLevyPercent || 0),
+    guaranteeCapKobo: Math.max(Number(p.guaranteeCapKobo || 0), 0),
+    guaranteeWindowDays: Math.max(Number(p.guaranteeWindowDays || 0), 0),
+    guaranteeLevyRefundedKobo: Math.max(Number(p.guaranteeLevyRefundedKobo || 0), 0),
     cashPaidKobo,
     refundCashKobo: Number(p.refundCashKobo ?? settlement?.clientCashRefundKobo
       ?? Math.max(clientRefundKobo - Math.min(walletAppliedKobo, clientRefundKobo), 0)),
@@ -359,6 +370,8 @@ function payoutRow(p: any, data: any): any {
     gross_job_value: money(p.jobValueKobo),
     platform_fee: money(p.platformFeeKobo),
     commission: money(p.commissionKobo),
+    commission_percent: p.commissionPercent ?? null,
+    commission_plan: p.commissionPlan ?? null,
     proforma_disbursed: money(p.proformaDisbursedKobo),
     net_expected: money(p.distributableKobo),
     net_paid: money(netPaidKobo),
@@ -486,6 +499,13 @@ const EarningsService: Record<string, any> = {
       artisan_name: fullNameOf(data.artisanProfiles.get(payment.artisanId), data.artisanUsers.get(payment.artisanId)),
       budget: money(payment.jobValueKobo),
       platform_fee: money(payment.platformFeeKobo),
+      guarantee_levy: money(payment.guaranteeLevyKobo || 0),
+      guarantee: payment.guaranteeLevyKobo > 0 ? {
+        levy_percent: payment.guaranteeLevyPercent,
+        cap_kobo: payment.guaranteeCapKobo,
+        claim_window_days: payment.guaranteeWindowDays,
+        levy_refunded: money(payment.guaranteeLevyRefundedKobo || 0),
+      } : null,
       promo_discount: money(payment.promoDiscountKobo || 0),
       promo_code: payment.promoCode || null,
       wallet_applied: money(payment.walletAppliedKobo || 0),
@@ -564,6 +584,7 @@ function clientPaymentRow(p: any, data: any): any {
     disputed: Boolean(job.openDisputeId),
     budget: money(p.jobValueKobo),
     platform_fee: money(p.platformFeeKobo),
+    guarantee_levy: money(p.guaranteeLevyKobo || 0),
     promo_discount: money(p.promoDiscountKobo || 0),
     promo_code: p.promoCode || null,
     wallet_applied: money(p.walletAppliedKobo || 0),

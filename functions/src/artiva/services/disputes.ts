@@ -8,6 +8,7 @@ import { Logger } from '../logger';
 import { round2, toIso, jobView } from '../helpers';
 import { signFilePath } from '../fileLinks';
 import { WalletService } from './wallet';
+import { GuaranteeService } from './guarantee';
 
 /**
  * Dispute resolution. While a dispute is open/under_review/pending_execution
@@ -52,21 +53,38 @@ async function loadJobPayment(jobId: any): Promise<any> {
 /** Exact money context for a job, in kobo. */
 async function moneyContext(jobId: any, payment: any): Promise<any> {
   const disbursed = await EscrowService.proformaDisbursed(jobId, payment);
-  const breakdown = EscrowService.calculateBreakdown(payment.jobValue);
+  // Snapshotted commission (Free 10% / Pro rate frozen at confirmation):
+  // a later plan change never moves dispute distributable amounts.
+  const breakdown = EscrowService.breakdownForPayment(payment);
   const distributableKobo = Math.max(kobo(breakdown.artisanLabor) - kobo(disbursed), 0);
   // Refund returns what the client actually paid: gross − disbursed − promo
   // (promo extinguished, never cash). Split shares are unchanged by promo.
   const funding = EscrowService.fundingOf(payment);
-  const refundKobo = Math.max(funding.grossTotalKobo - kobo(disbursed) - funding.promoDiscountKobo, 0);
+  // Guarantee levy: refunded with a full refund only when no claim was
+  // made; release/split keeps it in the fund (job stays claimable).
+  const guaranteeClaimMade = funding.guaranteeLevyKobo > 0
+    ? await GuaranteeService.hasClaimForJob(jobId) : false;
+  const guaranteeLevyRetainedKobo = guaranteeClaimMade ? funding.guaranteeLevyKobo : 0;
+  const refundKobo = Math.max(
+    funding.grossTotalKobo - kobo(disbursed) - funding.promoDiscountKobo - guaranteeLevyRetainedKobo, 0,
+  );
   return {
     jobValue: breakdown.jobValue,
     platformFee: breakdown.platformFee,
     commission: breakdown.commission,
+    commissionPercent: breakdown.commissionPercent,
+    commissionPlan: breakdown.commissionPlan,
     totalPaid: round2(payment.amount),
     cashPaidKobo: Number(payment.cashPaidKobo ?? funding.cashDueKobo),
     walletAppliedKobo: funding.walletAppliedKobo,
     promoDiscountKobo: funding.promoDiscountKobo,
     promoCode: payment.promoCode || null,
+    guaranteeLevyKobo: funding.guaranteeLevyKobo,
+    guaranteeLevyPercent: Number(payment.guaranteeLevyPercent || 0),
+    guaranteeCapKobo: Math.max(Number(payment.guaranteeCapKobo || 0), 0),
+    guaranteeWindowDays: Math.max(Number(payment.guaranteeWindowDays || 0), 0),
+    guaranteeClaimMade,
+    guaranteeLevyRetainedKobo,
     proformaDisbursed: disbursed,
     distributable: naira(distributableKobo),
     distributableKobo,
@@ -473,12 +491,15 @@ const DisputeService: Record<string, any> = {
         clientAmount: naira(clientKobo), clientAmountKobo: clientKobo,
         distributable: money0.distributable, proformaDisbursed: money0.proformaDisbursed,
         commission: money0.commission, platformFee: money0.platformFee,
+        commissionPercent: money0.commissionPercent, commissionPlan: money0.commissionPlan,
         promoDiscountKobo: money0.promoDiscountKobo,
         walletAppliedKobo: money0.walletAppliedKobo,
+        guaranteeLevyKobo: money0.guaranteeLevyKobo,
       };
       const allocation = EscrowService.refundAllocation(payment, {
         outcome, clientAmountKobo: clientKobo,
         disbursedKobo: kobo(money0.proformaDisbursed),
+        guaranteeLevyRetainedKobo: money0.guaranteeLevyRetainedKobo,
       });
       const execution = {
         artisanTransferDone: artisanKobo === 0,
@@ -486,6 +507,8 @@ const DisputeService: Record<string, any> = {
         clientCashRefundKobo: allocation.cashRefundKobo,
         clientWalletRefundKobo: allocation.walletRefundKobo,
         promoExtinguishedKobo: allocation.promoExtinguishedKobo,
+        guaranteeLevyRefundedKobo: allocation.guaranteeLevyRefundedKobo,
+        guaranteeLevyRetainedKobo: allocation.guaranteeLevyRetainedKobo,
         transferReference: `dispute_${id}_release`,
         refundNote: `Artiva dispute ${id} ${outcome} refund for job ${d.jobId}`,
       };
@@ -535,8 +558,12 @@ const DisputeService: Record<string, any> = {
             {
               outcome, clientAmountKobo: decision.clientAmountKobo,
               disbursedKobo: kobo(decision.proformaDisbursed || 0),
+              guaranteeLevyRetainedKobo: await GuaranteeService.hasClaimForJob(d.jobId)
+                ? Math.max(Number(payment.guaranteeLevyKobo || 0), 0) : 0,
             },
           );
+          execution.guaranteeLevyRefundedKobo = allocation.guaranteeLevyRefundedKobo;
+          execution.guaranteeLevyRetainedKobo = allocation.guaranteeLevyRetainedKobo;
           clientCashRefundKobo = allocation.cashRefundKobo;
           clientWalletRefundKobo = allocation.walletRefundKobo;
           execution = {
@@ -559,7 +586,8 @@ const DisputeService: Record<string, any> = {
         }
         if (clientCashRefundKobo > 0) {
           const mixedFunding = Number(decision.promoDiscountKobo || 0) > 0
-            || Number(decision.walletAppliedKobo || 0) > 0;
+            || Number(decision.walletAppliedKobo || 0) > 0
+            || Number(execution.guaranteeLevyRetainedKobo || 0) > 0;
           await PaystackService.refundTransaction({
             reference: d.paymentReference,
             // Legacy all-cash full refund omits amount (whole transaction);
@@ -599,6 +627,12 @@ const DisputeService: Record<string, any> = {
       });
       const escrowStatus = outcome === 'release' ? 'RELEASED'
         : outcome === 'refund' ? 'REFUNDED' : 'SPLIT_SETTLED';
+      if (outcome === 'refund') {
+        GuaranteeService.applyLevyRefundInTx(
+          tx, { reference: current.paymentReference, jobId: current.jobId },
+          execution.guaranteeLevyRefundedKobo || 0,
+        );
+      }
       tx.update(payRef, {
         escrowStatus,
         ...(outcome === 'refund' ? { status: 'refunded', refundedAt: now(), refundReason: `dispute_${id}` } : {}),
@@ -606,6 +640,8 @@ const DisputeService: Record<string, any> = {
         refundCashKobo: execution.clientCashRefundKobo || 0,
         refundWalletKobo: execution.clientWalletRefundKobo || 0,
         promoExtinguishedKobo: execution.promoExtinguishedKobo || 0,
+        guaranteeLevyRefundedKobo: execution.guaranteeLevyRefundedKobo || 0,
+        guaranteeLevyRetainedKobo: execution.guaranteeLevyRetainedKobo || 0,
         disputeSettlement: {
           disputeId: id, ...decision,
           clientCashRefundKobo: execution.clientCashRefundKobo || 0,

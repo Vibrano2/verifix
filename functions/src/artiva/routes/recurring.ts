@@ -10,6 +10,13 @@ import { asyncHandler } from '../errors';
 
 router.post('/', requireAuth, asyncHandler(async (req, res) => {
   const plan = await Scheduling.createPlan(req.user.uid, req.body || {});
+  if (plan.approval_required) {
+    return res.status(202).json({
+      success: true,
+      message: 'This recurring plan is over your organisation spend limit, so it needs owner/admin approval first. No plan has been created yet.',
+      data: plan,
+    });
+  }
   return res.status(201).json({ success: true, data: { plan, ...plan } });
 }));
 

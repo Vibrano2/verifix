@@ -5,6 +5,7 @@ import { EscrowService } from './escrow';
 import { ApiError } from '../errors';
 import { Logger } from '../logger';
 import { round2, notify, requirePositiveAmount } from '../helpers';
+import { assertNoMaterialsConflict } from './materials';
 
 const now = () => fb.FieldValue.serverTimestamp();
 
@@ -42,6 +43,9 @@ export const ProformaService: Record<string, any> = {
     if (['completed', 'refunded', 'cancelled'].includes(job.status)) {
       throw new ApiError(409, `Job is ${job.status}; proformas can no longer be submitted.`, 'JOB_CLOSED');
     }
+    // One materials path per job: a materials order (active or paid) blocks
+    // the proforma path so the same materials are never paid for twice.
+    await assertNoMaterialsConflict(jobId);
     const jobValue = Number(job.locked_job_value ?? job.budget ?? job.job_value ?? 0);
     if (jobValue > 0 && totalAmount > jobValue) {
       throw new ApiError(400, 'Proforma amount exceeds the job value held in escrow.', 'AMOUNT_EXCEEDS_ESCROW');
@@ -98,6 +102,9 @@ export const ProformaService: Record<string, any> = {
     const jobSnap = await fb.db.collection('jobs').doc(jobId).get();
     if (!jobSnap.exists) throw new ApiError(404, 'Job not found', 'JOB_NOT_FOUND');
     const job = jobSnap.data();
+    // Defense in depth: never disburse a proforma on a job whose materials
+    // were paid through a materials order (separate escrow).
+    await assertNoMaterialsConflict(jobId);
     if (!job.paymentReference) throw new ApiError(409, 'Job has no escrow payment; proforma cannot be disbursed.', 'ESCROW_NOT_HELD');
     const payRef = fb.db.collection('payments').doc(job.paymentReference);
     const paySnap0 = await payRef.get();
@@ -119,7 +126,7 @@ export const ProformaService: Record<string, any> = {
       if (payment.status !== 'paid' || !EscrowService.HELD_STATES.includes(payment.escrowStatus)) {
         throw new ApiError(409, `Escrow is ${payment.escrowStatus}; proforma cannot be disbursed.`, 'ESCROW_NOT_HELD');
       }
-      const breakdown = EscrowService.calculateBreakdown(payment.jobValue);
+      const breakdown = EscrowService.breakdownForPayment(payment); // snapshotted commission
       const alreadyCounted = p.countedInEscrow ? Number(p.total_amount) : 0;
       const cumulative = round2(disbursedBefore - alreadyCounted + Number(p.total_amount));
       if (cumulative > breakdown.artisanLabor) {

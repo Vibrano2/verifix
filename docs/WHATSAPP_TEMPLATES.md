@@ -158,6 +158,16 @@ Params: `{{1}}` artisan first name, `{{2}}` trade, `{{3}}` agreed amount, `{{4}}
 > Hi {{1}}, your quote of {{3}} for the {{2}} job on Artiva was accepted. Open the app to message the client: {{4}}
 > Reply STOP to stop WhatsApp alerts.
 
+### `artiva_support_reply` — support replied to a ticket (requester)
+Params: `{{1}}` first name, `{{2}}` ticket reference (e.g. SUP-ABC234), `{{3}}` app link
+> Hi {{1}}, Artiva support has replied to your ticket {{2}}. Open Artiva to read the reply and continue the conversation: {{3}}
+> Reply STOP to stop WhatsApp alerts.
+
+### `artiva_guarantee_claim_update` — guarantee claim opened/responded/decided/paid (client + artisan)
+Params: `{{1}}` first name, `{{2}}` claim status (e.g. opened, approved in full, paid), `{{3}}` amount, `{{4}}` app link
+> Hi {{1}}, your Artiva guarantee claim is {{2}} ({{3}}). Open Artiva to see the details and any next step: {{4}}
+> Reply STOP to stop WhatsApp alerts.
+
 ### `artiva_safety_alert` — SOS pressed; sent to the user's emergency contacts (not account holders)
 Params: `{{1}}` emergency contact name, `{{2}}` first name of the person who pressed SOS, `{{3}}` trade, `{{4}}` job area/city (never exact address), `{{5}}` app link
 > Hi {{1}}, safety alert from Artiva: {{2}} pressed SOS during a {{3}} job ({{4}}). Please try to reach them now. If you believe they are in immediate danger, call 112. Artiva has also alerted its admin team; Artiva is not an emergency service. Details: {{5}}
@@ -177,11 +187,19 @@ Params: `{{1}}` emergency contact name, `{{2}}` first name of the person who pre
   reserved for the day-before / 2-hours-before job reminder above, deduped
   per reminder kind + scheduled instant.
 - Multi-quote notices: invitation, first quote received, and quote accepted
-  use the templates above (21 templates total, including the SOS safety alert to emergency contacts). Later quotes, quote
+  use the templates above (23 templates total, including the SOS safety alert to emergency contacts, the support-reply alert and the guarantee-claim update). Later quotes, quote
   declined/closed/expired/extended, round-expired and deadline reminders are
   in-app only, so a busy round never spams WhatsApp.
 - A WhatsApp failure never blocks or rolls back a payment, release, refund,
   or job transition; it is logged as `failed` with the provider error.
+- Support replies: an admin reply sends `artiva_support_reply` to the
+  signed-in requester (in-app copy always written) or, for a guest ticket
+  with a phone number, to that number via the external-phone path (the
+  guest gave it as their support contact; STOP opts out). Guests with
+  email-only contact get no WhatsApp/in-app message — the reply is on
+  their private ticket link, and the admin screen reports the honest
+  notification status. New-ticket and requester-reply alerts to admins
+  are in-app only. Deduped per reply message id.
 - Safety SOS: emergency contacts are not Artiva account holders, so there is
   no in-app copy for them — delivery status (`sent` / `failed` /
   `skipped-unconfigured` / `skipped-no-optin`) is recorded on the incident
@@ -198,3 +216,10 @@ Params: `{{1}}` emergency contact name, `{{2}}` first name of the person who pre
   `WHATSAPP_TEMPLATE_LANGUAGE` (default `en`) — the backend never requests
   an unapproved language. In-app notification messages for core events are
   localized independently of WhatsApp approval (see `docs/I18N.md`).
+
+- Guarantee claims: opening, responses, decisions and recorded payouts send
+  `artiva_guarantee_claim_update` to the client and artisan (in-app copy
+  always written), deduped per claim state/response. The admin new-claim
+  alert is in-app only. The template must be approved in WhatsApp Manager
+  before sends succeed; until then delivery is logged honestly as failed/
+  skipped and the claim flow is never blocked.

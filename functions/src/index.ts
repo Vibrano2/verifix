@@ -55,6 +55,16 @@ import artivaPromoRoutes from './artiva/routes/promos';
 import artivaCatalogueRoutes from './artiva/routes/catalogue';
 import artivaPublicRoutes from './artiva/routes/public';
 import artivaSafetyRoutes from './artiva/routes/safety';
+import artivaChatVoiceRoutes from './artiva/routes/chatVoice';
+import artivaProRoutes from './artiva/routes/pro';
+import artivaOrganizationRoutes from './artiva/routes/organizations';
+import artivaMaterialsRoutes from './artiva/routes/materials';
+import { supportRouter as artivaSupportRoutes, helpRouter as artivaHelpRoutes, supportAdminRouter as artivaSupportAdminRoutes } from './artiva/routes/support';
+import artivaGuaranteeRoutes from './artiva/routes/guarantee';
+import artivaJobHelperRoutes from './artiva/routes/jobHelper';
+import artivaAcademyRoutes, { academyAdminRouter as artivaAcademyAdminRoutes } from './artiva/routes/academy';
+import * as ArtivaPro from './artiva/services/artivaPro';
+import * as Materials from './artiva/services/materials';
 
 const paystackSecret = defineSecret('PAYSTACK_SECRET_KEY');
 const encryptionSecret = defineSecret('ENCRYPTION_KEY');
@@ -66,11 +76,17 @@ const cronSecret = defineSecret('CRON_SECRET');
 const fileLinkSecret = defineSecret('FILE_LINK_SECRET');
 const safetyLinkSecret = defineSecret('SAFETY_LINK_SECRET');
 const safetyCodeSecret = defineSecret('SAFETY_CODE_SECRET');
+const supportLinkSecret = defineSecret('SUPPORT_LINK_SECRET');
+const materialsCodeSecret = defineSecret('MATERIALS_CODE_SECRET');
+const translationApiKeySecret = defineSecret('TRANSLATION_API_KEY');
+const aiJobHelperApiKeySecret = defineSecret('AI_JOB_HELPER_API_KEY');
 
 const ALL_SECRETS = [
   paystackSecret, encryptionSecret, adminUidSecret,
   whatsappTokenSecret, whatsappVerifySecret, whatsappAppSecret,
   cronSecret, fileLinkSecret, safetyLinkSecret, safetyCodeSecret,
+  supportLinkSecret, materialsCodeSecret, translationApiKeySecret,
+  aiJobHelperApiKeySecret,
 ];
 
 const app = express();
@@ -162,6 +178,30 @@ const paystackWebhook = asyncHandler(async (req: any, res: express.Response) => 
   }
   const event = req.body || {};
   const legacy = new PaymentService();
+  // Round-3: Pro and materials charges share this webhook and must never
+  // be applied as job escrow (or legacy transactions).
+  try {
+    const proResult: any = await ArtivaPro.handleWebhookEvent(event, rawBody);
+    if (proResult?.handled) {
+      return res.status(200).json({
+        received: true, processed: proResult.processed !== false, ...proResult,
+      });
+    }
+  } catch (err: any) {
+    Logger.error(`Webhook ${event?.event} (Pro) not applied: ${err.message}`);
+    return res.status(200).json({ received: true, processed: false, error: err.code || 'PROCESSING_ERROR' });
+  }
+  try {
+    const materialsResult: any = await Materials.handleWebhookEvent(event);
+    if (materialsResult?.handled) {
+      return res.status(200).json({
+        received: true, processed: materialsResult.processed !== false, ...materialsResult,
+      });
+    }
+  } catch (err: any) {
+    Logger.error(`Webhook ${event?.event} (materials) not applied: ${err.message}`);
+    return res.status(200).json({ received: true, processed: false, error: err.code || 'PROCESSING_ERROR' });
+  }
   try {
     if (event.event === 'charge.success' && event.data?.reference) {
       try {
@@ -223,6 +263,7 @@ app.use('/api/jobs', jobQuotesRouter);
 app.use('/api/quotes', quotesRouter);
 app.use('/api/payments', artivaPaymentRoutes);
 app.use(['/api/proforma', '/api/proformas'], artivaProformaRoutes);
+app.use('/api/chat', artivaChatVoiceRoutes);
 app.use('/api/chat', artivaChatRoutes);
 app.use('/api/admin', artivaAdminRoutes);
 app.use('/api/cron', artivaCronRoutes);
@@ -237,6 +278,16 @@ app.use('/api/promos', artivaPromoRoutes);
 app.use('/api/catalogue', artivaCatalogueRoutes);
 app.use('/api/public', artivaPublicRoutes);
 app.use('/api/safety', artivaSafetyRoutes);
+app.use('/api/pro', artivaProRoutes);
+app.use('/api/organizations', artivaOrganizationRoutes);
+app.use('/api/materials', artivaMaterialsRoutes);
+app.use('/api/support', artivaSupportRoutes);
+app.use('/api/guarantee', artivaGuaranteeRoutes);
+app.use('/api/help', artivaHelpRoutes);
+app.use('/api/job-helper', artivaJobHelperRoutes);
+app.use('/api/academy', artivaAcademyRoutes);
+app.use('/api/admin', artivaSupportAdminRoutes);
+app.use('/api/admin', artivaAcademyAdminRoutes);
 
 // Original Verifix routers (fallback for uncovered paths).
 app.use('/api/auth', authRoutes);
@@ -309,7 +360,7 @@ export const processNoResponseRefundsScheduler = onSchedule({
 
 const SCHEDULER_SECRETS = [
   paystackSecret, whatsappTokenSecret, fileLinkSecret,
-  safetyLinkSecret, safetyCodeSecret,
+  safetyLinkSecret, safetyCodeSecret, supportLinkSecret, materialsCodeSecret,
 ];
 
 export const artivaFiveMinuteTasks = onSchedule({
@@ -323,6 +374,7 @@ export const artivaFiveMinuteTasks = onSchedule({
     ['quotes', () => CronService.runQuoteTasks()],
     ['walletPromo', () => CronService.runWalletPromoTasks()],
     ['catalogue', () => CronService.runCatalogueTasks()],
+    ['materials', () => CronService.runMaterialsTasks()],
   ];
   for (const [name, run] of tasks) {
     try {
@@ -359,3 +411,11 @@ export const artivaTrustRecompute = onSchedule({
   await CronService.runTrustTasks();
 });
 
+
+export const artivaProTasks = onSchedule({
+  schedule: 'every 60 minutes',
+  secrets: SCHEDULER_SECRETS,
+  timeoutSeconds: 300,
+}, async () => {
+  await CronService.runProTasks();
+});

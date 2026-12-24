@@ -97,7 +97,16 @@ router.get('/:slug', optionalAuth, asyncHandler(async (req, res) => {
 }));
 
 router.post('/:id/book', requireAuth, asyncHandler(async (req, res) => {
-  const result = await Catalogue.bookService(req.params.id, req.user.uid, req.body || {});
+  const result = await Catalogue.bookService(req.params.id, req.user.uid, {
+    ...(req.body || {}), catalogue_service_id: req.params.id,
+  });
+  if (result.approval_required) {
+    return res.status(202).json({
+      success: true,
+      message: 'This booking is over your organisation spend limit, so it needs owner/admin approval first. No job has been created and no artisan invited yet.',
+      data: result,
+    });
+  }
   return res.status(201).json({
     success: true,
     message: result.invited_count > 0

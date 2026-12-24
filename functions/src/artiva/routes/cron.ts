@@ -62,6 +62,20 @@ const safety = asyncHandler(async (req, res) => {
 });
 router.get('/safety', requireCronOrAdmin, safety);
 router.post('/safety', requireCronOrAdmin, safety);
+const pro = asyncHandler(async (req, res) => {
+  Logger.info('Cron trigger: runProTasks');
+  const result = await CronService.runProTasks();
+  return res.json({ success: true, data: result, ...result });
+});
+router.get('/pro', requireCronOrAdmin, pro);
+router.post('/pro', requireCronOrAdmin, pro);
+const materials = asyncHandler(async (req, res) => {
+  Logger.info('Cron trigger: runMaterialsTasks');
+  const result = await CronService.runMaterialsTasks();
+  return res.json({ success: true, data: result, ...result });
+});
+router.get('/materials', requireCronOrAdmin, materials);
+router.post('/materials', requireCronOrAdmin, materials);
 router.get('/daily-maintenance', requireCronOrAdmin, dailyMaintenance);
 router.post('/daily-maintenance', requireCronOrAdmin, dailyMaintenance);
 

@@ -3,6 +3,7 @@ import { fb, DocData } from '../db';
 import { Logger } from '../logger';
 import { publicArtisan } from '../helpers';
 import * as Scheduling from './scheduling';
+import * as Organizations from './organizations';
 
 /** Both trade vocabularies in the wild map to one canonical key. */
 const TRADE_ALIASES: Record<string, string> = {
@@ -40,11 +41,12 @@ export const MatchingService: Record<string, any> = {
 
   /**
    * Normalised 0..1 priority score. Trust tier adds a documented boost
-   * (Trusted +0.03, Top Pro +0.06, Elite +0.10 — see docs/TRUST_TIERS.md);
-   * it only reorders eligible artisans, never overrides eligibility,
-   * availability or slot checks.
+   * (Trusted +0.03, Top Pro +0.06, Elite +0.10 — see docs/TRUST_TIERS.md)
+   * and Artiva Pro adds ARTIVA_PRO_RANKING_BOOST (default +0.05 — see
+   * docs/ARTIVA_PRO.md); both only reorder eligible artisans, never
+   * override eligibility, availability or slot checks.
    */
-  calculatePriorityScore({ avgRating = 0, completedJobs = 0, responseSpeedMinutes = null, isVerified = false, trustTier = null }: any) {
+  calculatePriorityScore({ avgRating = 0, completedJobs = 0, responseSpeedMinutes = null, isVerified = false, trustTier = null, isPro = false }: any) {
     let speed = 0.5;
     if (responseSpeedMinutes !== null && responseSpeedMinutes !== undefined) {
       if (responseSpeedMinutes < 30) speed = 1.0;
@@ -53,12 +55,13 @@ export const MatchingService: Record<string, any> = {
       else speed = 0;
     }
     const tierBoost = require('./trust').TIER_RANKING_BOOST[trustTier] || 0;
+    const proBoost = isPro ? require('./artivaPro').rankingBoost() : 0;
     const score =
       (Math.min(Math.max(Number(avgRating) || 0, 0), 5) / 5) * 0.40 +
       (Math.min(Number(completedJobs) || 0, 50) / 50) * 0.30 +
       speed * 0.20 +
       (isVerified ? 1.0 : 0.3) * 0.10 +
-      tierBoost;
+      tierBoost + proBoost;
     return parseFloat(Math.min(1, Math.max(0, score)).toFixed(4));
   },
 
@@ -76,6 +79,11 @@ export const MatchingService: Record<string, any> = {
     // Blocked pairs (either direction) never match again.
     const blockedIds = await require('./safety').blockedCounterpartIds(job.clientId)
       .catch(() => new Set());
+    // Org preferred pool: ranked first among eligible artisans,
+    // eligibility (verified/available/trade/slot/blocked) unchanged.
+    const preferredIds: Set<any> = job.orgId
+      ? await Organizations.preferredArtisanIds(job.orgId).catch(() => new Set())
+      : new Set();
     const candidates: DocData[] = [];
     snap.forEach((doc: any) => {
       const d = doc.data();
@@ -91,11 +99,14 @@ export const MatchingService: Record<string, any> = {
         responseSpeedMinutes: d.avgResponseMinutes,
         isVerified: true,
         trustTier: d.trustTier || null,
+        isPro: require('./artivaPro').profileProEntitled(d),
       });
       const sameArea = jobLocation && locationText(d.location_details || d.location).toLowerCase().includes('life camp') && jobLocation.includes('life camp');
+      const preferred = preferredIds.has(doc.id);
       candidates.push({
         artisan: publicArtisan(doc.id, d),
         score,
+        preferred,
         distanceKm: null, // not measured; never fabricated
         _rank: score + (sameArea ? 0.02 : 0) + Math.random() * 0.01,
       });
@@ -113,7 +124,7 @@ export const MatchingService: Record<string, any> = {
       }));
       matches = checked.filter(Boolean) as DocData[];
     }
-    matches.sort((a: DocData, b: DocData) => b._rank - a._rank);
+    matches.sort((a: DocData, b: DocData) => (Number(b.preferred) - Number(a.preferred)) || (b._rank - a._rank));
     Logger.info(`Matching for job ${jobId}: ${matches.length} artisans (trade ${wanted})`);
     return matches.map(({ _rank, ...rest }: DocData) => rest);
   },
@@ -136,6 +147,7 @@ export const MatchingService: Record<string, any> = {
         responseSpeedMinutes: artisan.avgResponseMinutes,
         isVerified: Boolean(artisan.isVerified || artisan.verified),
         trustTier: artisan.trustTier || null,
+        isPro: require('./artivaPro').profileProEntitled(artisan),
       }),
       updatedAt: fb.FieldValue.serverTimestamp(),
     };

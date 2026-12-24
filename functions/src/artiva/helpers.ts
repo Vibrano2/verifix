@@ -64,6 +64,13 @@ export function publicArtisan(id: string, d: DocData = {}): DocData {
         trust_badges: trust.badges,
       };
     })(),
+    // Artiva Pro chip: only while entitled (active/grace/cancelled-to-
+    // period-end), recomputed from mirror dates at read time. Lazy require
+    // avoids a load cycle (artivaPro -> notifications/paystack).
+    ...(() => {
+      const entitled = require('./services/artivaPro').profileProEntitled(d);
+      return { is_pro: entitled, plan: entitled ? 'pro' : 'free' };
+    })(),
     priority_score: Number(d.priority_score ?? d.priorityScore ?? 0),
     no_response_flags: Number(d.no_response_flags ?? 0),
     created_at: toIso(d.createdAt || d.created_at),
@@ -92,6 +99,13 @@ export function jobView(id: string, j: DocData = {}): DocData {
     progress_status: j.progressStatus || j.progress_status || null,
     payment_reference: j.paymentReference || null,
     open_dispute_id: j.openDisputeId || null,
+    guarantee_levy_kobo: Number.isInteger(j.guaranteeLevyKobo) ? j.guaranteeLevyKobo : null,
+    guarantee_levy_percent: j.guaranteeLevyPercent ?? null,
+    guarantee_cap_kobo: Number.isInteger(j.guaranteeCapKobo) ? j.guaranteeCapKobo : null,
+    guarantee_window_days: Number.isInteger(j.guaranteeWindowDays) ? j.guaranteeWindowDays : null,
+    open_guarantee_claim_id: j.openGuaranteeClaimId || null,
+    guarantee_claim_status: j.guaranteeClaimStatus || null,
+    completed_at: toIso(j.completedAt),
     dispute_status: j.disputeStatus || null,
     rebooked_from_job_id: j.rebookedFromJobId || null,
     source: j.source || null,
@@ -122,6 +136,12 @@ export function jobView(id: string, j: DocData = {}): DocData {
     catalogue_snapshot: j.catalogueSnapshot || null,
     catalogue_deadline: toIso(j.catalogueDeadline),
     catalogue_city: j.catalogueCity || null,
+    org_id: j.orgId || null, orgId: j.orgId || null,
+    property_id: j.propertyId || null, propertyId: j.propertyId || null,
+    property_name: j.propertyName || null,
+    booked_by: j.bookedBy || null,
+    budget_kobo: Number.isInteger(j.budgetKobo) ? j.budgetKobo : null,
+    org_approval_request_id: j.orgApprovalRequestId || null,
     recurring_plan_id: j.recurringPlanId || null,
     occurrence_date: j.occurrenceDate || null,
     payment_deadline: toIso(j.paymentDeadline),

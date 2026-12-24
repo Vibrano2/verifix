@@ -188,6 +188,16 @@ export const CronService: Record<string, any> = {
     return require('./safety').runSafetyTasks(nowDate);
   },
 
+  /** Artiva Pro lifecycle: past-due grace + expiry transitions. Idempotent. */
+  async runProTasks(nowDate: Date = new Date()) {
+    return require('./artivaPro').runProTasks(nowDate);
+  },
+
+  /** Materials orders: expire unapproved/unpaid orders. Idempotent. */
+  async runMaterialsTasks(nowDate: Date = new Date()) {
+    return require('./materials').runMaterialsTasks(nowDate);
+  },
+
   async runDailyMaintenance() {
     const cutoff = new Date(Date.now() - 90 * 24 * 60 * 60 * 1000);
     const snap = await fb.db.collection('analyticsEvents').where('timestamp', '<', cutoff).limit(200).get();

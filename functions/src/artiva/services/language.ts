@@ -49,8 +49,8 @@ export function whatsappLanguageFor(recipientLanguage: any): string {
   return process.env.WHATSAPP_TEMPLATE_LANGUAGE || 'en';
 }
 
-// Core-event in-app message templates. {trade} and {amount} are filled by
-// the notification service; missing values degrade to generic wording in
+// Core-event in-app message templates. {trade}, {amount} and {reference}
+// are filled by the notification service; missing values degrade to generic wording in
 // each language (the caller passes trade/amount for these events).
 export const MESSAGE_TEMPLATES: Record<string, Record<string, string>> = {
   job_matched: {
@@ -149,6 +149,18 @@ export const MESSAGE_TEMPLATES: Record<string, Record<string, string>> = {
     ig: 'Enyochala gị na Artiva. Ị nwere ike ịnata ọrụ ugbu a.',
     pcm: 'We don verify you for Artiva. You fit collect work now.',
   },
+  support_reply: {
+    ha: 'Tallafi ya amsa tikitinka {reference}. Buɗe Artiva don karanta amsar.',
+    yo: 'Ẹgbẹ́ ìrànlọ́wọ́ ti dáhùn sí tíkẹ́ẹ̀tì rẹ {reference}. Ṣí Artiva láti ka ìdáhùn náà.',
+    ig: 'Ndị nkwado azaghachila tiketi gị {reference}. Mepee Artiva ka ị gụọ azịza ya.',
+    pcm: 'Support don reply your ticket {reference}. Open Artiva read the reply.',
+  },
+  guarantee_claim_update: {
+    ha: 'An sabunta da’awarka ta garanti {reference}. Buɗe Artiva don ganin cikakken bayani.',
+    yo: 'Wọ́n ti ṣe àtúnṣe sí ẹ̀tọ́ garanti rẹ {reference}. Ṣí Artiva láti wo ẹ̀kúnrẹ́rẹ́.',
+    ig: 'Emeliteela nkwuputa garanti gi {reference}. Mepee Artiva ka i hu nkowa.',
+    pcm: 'Dem don update your guarantee claim {reference}. Open Artiva see the full tori.',
+  },
   verification_rejected: {
     ha: 'Ba a amince da tabbatarwarka ba tukuna. Buɗe Artiva don ganin abin da za a gyara.',
     yo: 'A kò tíì fọwọ́ sí ìṣàyẹ̀wò rẹ. Ṣí Artiva láti wo ohun tí o máa ṣe àtúnṣe.',
@@ -164,7 +176,7 @@ export const MESSAGE_TEMPLATES: Record<string, Record<string, string>> = {
 export function localizedMessage(
   event: string,
   language: any,
-  { trade, amountText }: { trade?: any; amountText?: any } = {}
+  { trade, amountText, reference }: { trade?: any; amountText?: any; reference?: any } = {}
 ): string | null {
   const code = normalizeLanguage(language);
   if (!code || code === 'en') return null;
@@ -172,5 +184,6 @@ export function localizedMessage(
   if (!template) return null;
   return template
     .replace('{trade}', trade || 'Artiva')
-    .replace('{amount}', amountText || '');
+    .replace('{amount}', amountText || '')
+    .replace('{reference}', reference || '');
 }

@@ -41,6 +41,13 @@ const TIER_LABELS: Record<string, string> = {
 };
 const tierRank = (tier: any): number => Math.max(TIERS.indexOf(tier), 0);
 
+/** Academy badge (services/academy): internal training, never accreditation. */
+const ACADEMY_BADGE = {
+  id: 'academy_certified',
+  label: 'Academy Certified',
+  criteria: 'Passed every published core module of the Artiva Academy (Artiva internal training — not an external accreditation or trade licence). The badge lapses if a new core module is published until it is passed.',
+};
+
 /** Ranking boost added to the 0..1 matching priority score (documented). */
 const TIER_RANKING_BOOST: Record<string, number> = {
   unverified: 0, verified: 0, trusted: 0.03, top_pro: 0.06, elite: 0.10,
@@ -129,12 +136,24 @@ const COUNTED_DISPUTE_STATUSES = new Set([
  * reported separately and never used for tier decisions).
  */
 async function computeStats(uid: any, profile: DocData, nowDate: any = new Date()): Promise<DocData> {
-  const [jobsSnap, ratingsSnap, disputesSnap, favoritesSnap] = await Promise.all([
+  const [jobsSnap, ratingsSnap, disputesSnap, favoritesSnap, academyModulesSnap, academyProgressSnap] = await Promise.all([
     fb.db.collection('jobs').where('artisanId', '==', uid).limit(2000).get(),
     fb.db.collection('ratings').where('artisanId', '==', uid).limit(2000).get(),
     fb.db.collection('disputes').where('artisanId', '==', uid).limit(1000).get(),
     fb.db.collection('favorites').where('artisanId', '==', uid).limit(1000).get(),
+    fb.db.collection('academyModules').limit(500).get(),
+    fb.db.collection('academyProgress').doc(uid).get(),
   ]);
+  // Academy certification from real passes vs the published core set
+  // (same rule as services/academy.certificationState; duplicated here to
+  // avoid a require cycle — academy requires trust, not vice versa).
+  const academyPassed = (academyProgressSnap.exists
+    && academyProgressSnap.data().passedModules) || {};
+  const academyCore = academyModulesSnap.docs
+    .filter((d: any) => d.data().published === true && d.data().core === true);
+  const academyCorePassed = academyCore.filter((d: any) => academyPassed[d.id]?.passedAt);
+  const academyCertified = academyCore.length > 0
+    && academyCorePassed.length === academyCore.length;
   const jobs = jobsSnap.docs.map((d: any) => ({ id: d.id, ...d.data() }));
   const ratings = ratingsSnap.docs.map((d: any) => d.data())
     .filter((r: any) => Number.isFinite(Number(r.score)) && Number(r.score) >= 1 && Number(r.score) <= 5);
@@ -207,6 +226,12 @@ async function computeStats(uid: any, profile: DocData, nowDate: any = new Date(
     account_age_days: accountSince
       ? Math.max(0, Math.floor((nowDate.getTime() - accountSince.getTime()) / DAY_MS)) : null,
     member_since: accountSince ? accountSince.toISOString() : null,
+    academy_certified: academyCertified,
+    academy_core_total: academyCore.length,
+    academy_core_passed: academyCorePassed.length,
+    academy_certified_at: academyCertified
+      ? academyCorePassed.map((d: any) => academyPassed[d.id].passedAt).sort().slice(-1)[0]
+      : null,
   };
 }
 
@@ -356,6 +381,16 @@ function evaluateBadges(stats: any, record: any, nowDate: any = new Date(), t: a
       },
     },
   ];
+  badges.push({
+    ...ACADEMY_BADGE,
+    earned: stats.academy_certified === true,
+    ...(stats.academy_certified && stats.academy_certified_at
+      ? { earned_at: stats.academy_certified_at } : {}),
+    progress: {
+      current: stats.academy_core_passed || 0,
+      required: stats.academy_core_total || 0,
+    },
+  });
   if (stats.on_time_samples > 0) {
     badges.push({
       id: 'on_time',
@@ -382,6 +417,7 @@ function publicBadges(badges: any): DocData[] {
     criteria: badge.criteria,
     ...(badge.checked_at ? { checked_at: badge.checked_at } : {}),
     ...(badge.expires_at ? { expires_at: badge.expires_at } : {}),
+    ...(badge.earned_at ? { earned_at: badge.earned_at } : {}),
   }));
 }
 
@@ -400,6 +436,7 @@ function storedTrust(profile: DocData = {}): DocData {
         id: String(b.id), label: String(b.label), criteria: String(b.criteria || ''),
         ...(b.checked_at ? { checked_at: b.checked_at } : {}),
         ...(b.expires_at ? { expires_at: b.expires_at } : {}),
+        ...(b.earned_at ? { earned_at: b.earned_at } : {}),
       }))
     : null;
   if (!badges) {
@@ -410,6 +447,18 @@ function storedTrust(profile: DocData = {}): DocData {
     }] : [];
   }
   if (!verified) badges = badges.filter((b: any) => b.id !== 'id_verified');
+  // Academy badge shows only while the synced certification flag is true
+  // (a new core module lapses it — services/academy.syncCertifications).
+  if (profile.academyCertified === true) {
+    if (!badges.some((b: any) => b.id === ACADEMY_BADGE.id)) {
+      badges.push({
+        ...ACADEMY_BADGE,
+        ...(profile.academyCertifiedAt ? { earned_at: toIso(profile.academyCertifiedAt) } : {}),
+      });
+    }
+  } else {
+    badges = badges.filter((b: any) => b.id !== ACADEMY_BADGE.id);
+  }
   return { tier, tier_label: TIER_LABELS[tier], badges };
 }
 
@@ -882,6 +931,7 @@ async function adminDetail(uid: any, nowDate: any = new Date()): Promise<DocData
 }
 
 export {
+  ACADEMY_BADGE,
   TIERS,
   TIER_LABELS,
   TIER_RANKING_BOOST,

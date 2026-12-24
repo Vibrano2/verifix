@@ -50,6 +50,8 @@ export const TEMPLATES: Record<string, string> = {
   quote_received: 'artiva_quote_received',
   quote_accepted: 'artiva_quote_accepted',
   safety_alert: 'artiva_safety_alert',
+  support_reply: 'artiva_support_reply',
+  guarantee_claim_update: 'artiva_guarantee_claim_update',
 };
 
 // Legacy notify() type names -> canonical event. Types absent here (e.g.
@@ -141,6 +143,8 @@ export function templateParams(event: string, ctx: DocData): any[] {
     case 'quote_received': return [name, trade, amount, link];
     case 'quote_accepted': return [name, trade, amount, link];
     case 'safety_alert': return [name, ctx.person || 'An Artiva user', trade, ctx.area || 'their job area', link];
+    case 'support_reply': return [name, ctx.reference || 'your ticket', link];
+    case 'guarantee_claim_update': return [name, ctx.outcome || 'updated', amount, link];
     default: return [name, link];
   }
 }
@@ -236,7 +240,7 @@ async function sendWhatsAppTemplate({ to, templateName, params, language }: DocD
 export async function notifyUser({
   uid, event, message, jobId = null, entityId = null, amount = null,
   trade = null, supplier = null, outcome = null, when = null, dedupeState = null, extra = {},
-  person = null, area = null,
+  person = null, area = null, reference = null,
 }: DocData): Promise<DocData> {
   try {
     if (!uid || !event) return { status: 'error', error: 'uid and event are required' };
@@ -268,6 +272,7 @@ export async function notifyUser({
     const localized = LanguageService.localizedMessage(event, recipientLanguage, {
       trade: messageTrade,
       amountText: amount === null || amount === undefined ? '' : formatNaira(amount),
+      reference,
     });
 
     // In-app notification (deterministic id = dedupe key, same shape the
@@ -318,7 +323,7 @@ export async function notifyUser({
         templateName,
         language: templateLanguage,
         params: templateParams(event, {
-          name: recipient.name, trade: jobTrade || recipient.trade, amount, supplier, outcome, when, person, area,
+          name: recipient.name, trade: jobTrade || recipient.trade, amount, supplier, outcome, when, person, area, reference,
         }),
       });
       return finish('sent', {
@@ -349,6 +354,10 @@ export async function notify(recipientUid: string, { type, message, jobId = null
     amount: rest.amount ?? extra.amount ?? null,
     trade: rest.trade || null,
     supplier: rest.supplier || extra.supplier || null,
+    outcome: rest.outcome || extra.outcome || null,
+    reference: rest.reference || extra.reference || null,
+    person: rest.person || extra.person || null,
+    area: rest.area || extra.area || null,
     when: rest.when || extra.when || null,
     dedupeState: rest.dedupeState || extra.dedupeState || null,
     extra,
@@ -366,7 +375,7 @@ export async function notify(recipientUid: string, { type, message, jobId = null
 export async function notifyExternalPhone({
   phone, event, jobId = null, entityId = null, dedupeState = null,
   name = null, person = null, trade = null, area = null, amount = null, when = null,
-  optedOut = false,
+  optedOut = false, reference = null, outcome = null, supplier = null,
 }: DocData): Promise<DocData> {
   try {
     const to = normalizePhoneNG(phone);
@@ -410,7 +419,7 @@ export async function notifyExternalPhone({
       const providerMessageId = await sendWhatsAppTemplate({
         to,
         templateName,
-        params: templateParams(event, { name, person, trade, area, amount, when }),
+        params: templateParams(event, { name, person, trade, area, amount, when, reference, outcome, supplier }),
       });
       return finish('sent', {
         template: templateName, providerMessageId, phoneLast4: to.slice(-4), sentAt: now(),

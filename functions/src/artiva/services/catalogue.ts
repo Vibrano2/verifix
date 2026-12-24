@@ -5,6 +5,8 @@ import { jobView, publicArtisan, toIso, round2, notify, analytics } from '../hel
 import { MatchingService, normalizeTrade } from './matching';
 import * as Scheduling from './scheduling';
 import * as Safety from './safety';
+import * as ArtivaPro from './artivaPro';
+import * as Organizations from './organizations';
 
 /**
  * Fixed-price service catalogue ("book a service, one tap").
@@ -41,6 +43,10 @@ import * as Safety from './safety';
  * Artisan opt-in lives on the public profile: catalogueOptIn (default
  * false — nobody is invited until they opt in) and
  * catalogueOptOutServiceIds[].
+ *
+ * Org bookings (org_id + property_id): property address/city are used,
+ * spend limits/approval apply, and the org's preferred pool is invited
+ * first among eligible opted-in artisans (eligibility unchanged).
  *
  * Notifications are in-app only (catalogue_* types have no WhatsApp
  * template yet); payment-held/reminder/payout templates fire as usual once
@@ -693,6 +699,9 @@ async function writeInvite(jobId: any, job: any, service: any, artisanId: any) {
 /** Invite eligible opted-in artisans, best matching rank first, up to cap. */
 async function inviteForJob(jobId: any, job: any, service: any) {
   const cap = inviteLimit();
+  // Artiva Pro: extra slots beyond the base cap, Pro artisans only
+  // (docs/ARTIVA_PRO.md); eligibility is never overridden.
+  const hardCap = cap + ArtivaPro.extraInvites();
   const snap = await fb.db.collection('artisanProfiles').limit(500).get();
   const candidates: any[] = [];
   for (const doc of snap.docs) {
@@ -706,22 +715,29 @@ async function inviteForJob(jobId: any, job: any, service: any) {
       ? profile.catalogueOptOutServiceIds : [];
     if (optOuts.includes(service.slug || job.catalogueServiceId)) continue;
     if (!artisanServesCity(profile, service, job.catalogueCity)) continue;
+    const isPro = ArtivaPro.profileProEntitled(profile);
     candidates.push({
       artisanId: doc.id,
       profile,
+      isPro,
       score: MatchingService.calculatePriorityScore({
         avgRating: profile.reputation_score || 0,
         completedJobs: profile.completed_jobs || 0,
         responseSpeedMinutes: profile.avgResponseMinutes,
         isVerified: true,
         trustTier: profile.trustTier || null,
+        isPro,
       }),
     });
   }
-  candidates.sort((a: any, b: any) => b.score - a.score);
+  const pool: Set<any> = job.orgId
+    ? await Organizations.preferredArtisanIds(job.orgId).catch(() => new Set())
+    : new Set();
+  candidates.sort((a: any, b: any) => (Number(pool.has(b.artisanId)) - Number(pool.has(a.artisanId))) || (b.score - a.score));
   const invited: string[] = [];
   for (const candidate of candidates) {
-    if (invited.length >= cap) break;
+    if (invited.length >= hardCap) break;
+    if (invited.length >= cap && !candidate.isPro) continue;
     const reason = await ineligibility(jobId, job, service, candidate.artisanId, candidate.profile);
     if (reason) continue;
     if (await writeInvite(jobId, job, service, candidate.artisanId)) invited.push(candidate.artisanId);
@@ -786,19 +802,30 @@ function bookingCityOf(body: any, location: any, service: any) {
  * invite eligible artisans. No payment is taken here — checkout happens
  * after an artisan accepts, through the normal escrow flow.
  */
-async function bookService(idOrSlug: any, uid: any, body: any = {}, nowDate: any = new Date()) {
+async function bookService(idOrSlug: any, uid: any, body: any = {}, nowDate: any = new Date()): Promise<any> {
   await Safety.assertNotSuspended(uid);
   const { id, service } = await loadService(idOrSlug);
   if (service.active !== true) {
     throw new ApiError(404, 'This service is not available for booking.', 'SERVICE_NOT_AVAILABLE');
   }
 
-  const location = body.location_details ?? body.location ?? null;
+  const selectedAddOns = parseSelectedAddOns(service, body.selected_add_ons ?? body.selectedAddOns);
+  const addOnsTotalKobo = selectedAddOns.reduce((sum: any, a: any) => sum + a.lineTotalKobo, 0);
+  const totalPriceKobo = Number(service.basePriceKobo) + addOnsTotalKobo;
+  // Org booking (optional): limits/approval on the frozen total; over-limit
+  // creates an approval request and NO job/invites.
+  const orgContext = await Organizations.resolveBookingContext(uid, body, {
+    mode: 'catalogue', amountKobo: totalPriceKobo,
+  });
+  if (orgContext?.approvalRequired) {
+    return { approval_required: true, approval: orgContext.approval };
+  }
+  const location = orgContext ? orgContext.location : (body.location_details ?? body.location ?? null);
   const addressText = locationText(location).trim();
   if (!addressText) {
     throw new ApiError(400, 'location (address/area) is required so the artisan can find you');
   }
-  const city = bookingCityOf(body, location, service);
+  const city = orgContext ? orgContext.property.city : bookingCityOf(body, location, service);
   const cities = Array.isArray(service.citiesServed) ? service.citiesServed : [];
   if (cities.length > 0) {
     if (!city) {
@@ -819,9 +846,6 @@ async function bookService(idOrSlug: any, uid: any, body: any = {}, nowDate: any
     }
   }
 
-  const selectedAddOns = parseSelectedAddOns(service, body.selected_add_ons ?? body.selectedAddOns);
-  const addOnsTotalKobo = selectedAddOns.reduce((sum: any, a: any) => sum + a.lineTotalKobo, 0);
-  const totalPriceKobo = Number(service.basePriceKobo) + addOnsTotalKobo;
   if (totalPriceKobo < MIN_PRICE_KOBO) {
     throw new ApiError(400, 'The selected options bring the total below the minimum job value.', 'INVALID_AMOUNT');
   }
@@ -880,6 +904,7 @@ async function bookService(idOrSlug: any, uid: any, body: any = {}, nowDate: any
       ? `${service.title} (fixed-price catalogue booking). Client notes: ${notes}`
       : `${service.title} (fixed-price catalogue booking).`,
     location, location_details: location,
+    ...Organizations.jobStamp(orgContext, totalPriceKobo),
     urgency: schedule.scheduledFor ? 'Scheduled' : 'Today',
     scheduledFor: schedule.scheduledFor, scheduled_for: schedule.scheduledFor,
     scheduledLocal: schedule.scheduledLocal,
@@ -907,6 +932,7 @@ async function bookService(idOrSlug: any, uid: any, body: any = {}, nowDate: any
     createdAt: nowTs(), updatedAt: nowTs(),
   };
   const docRef = await fb.db.collection('jobs').add(newJob);
+  await Organizations.markApprovalConsumed(orgContext, docRef.id);
   await analytics('catalogue_booked', uid, { jobId: docRef.id, serviceId: id, totalPriceKobo });
 
   let invited: string[] = [];

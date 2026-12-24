@@ -98,6 +98,13 @@ router.get('/artisans/:slug/portfolio/:index', asyncHandler(async (req, res) => 
 
 router.post('/artisans/:slug/book', requireAuth, asyncHandler(async (req, res) => {
   const result = await PublicProfiles.bookFromProfile(req.params.slug, req.user.uid, req.body || {});
+  if (result.approval_required) {
+    return res.status(202).json({
+      success: true,
+      message: 'This booking is over your organisation spend limit, so it needs owner/admin approval first. The artisan has not been booked yet.',
+      data: result,
+    });
+  }
   return res.status(201).json({
     success: true,
     message: 'Booked directly with this artisan. Pay through escrow to confirm.',
