@@ -59,7 +59,7 @@ export class JobController extends BaseController {
 
   async getJob(req: AuthenticatedRequest, res: Response): Promise<void> {
     try {
-      const { id } = req.params;
+      const id = String(req.params.id);
       const job = await this.jobService.getJobById(id);
 
       if (!job) {
@@ -81,7 +81,7 @@ export class JobController extends BaseController {
       if (!req.user) {
         return this.sendUnauthorized(res, 'Authentication required');
       }
-      const { id } = req.params;
+      const id = String(req.params.id);
       const job = await this.jobService.updateJob(id, req.user.uid, req.body, this.isAdmin(req));
       this.sendSuccess(res, 'Job updated successfully', { job });
     } catch (error) {
@@ -132,7 +132,7 @@ export class JobController extends BaseController {
         return this.sendUnauthorized(res, 'Authentication required');
       }
 
-      const { id } = req.params;
+      const id = String(req.params.id);
       const { artisan_id } = req.body;
 
       if (!artisan_id) {
@@ -208,7 +208,7 @@ export class JobController extends BaseController {
         return this.sendUnauthorized(res, 'Authentication required');
       }
 
-      const { id } = req.params;
+      const id = String(req.params.id);
       let { match_id, rating, review } = req.body;
       const db = admin.firestore();
 
@@ -275,7 +275,7 @@ export class JobController extends BaseController {
         return this.sendUnauthorized(res, 'Authentication required');
       }
 
-      const { id } = req.params;
+      const id = String(req.params.id);
       await this.jobService.cancelJob(id, req.user.uid);
       this.sendSuccess(res, 'Job cancelled successfully');
     } catch (error) {
@@ -285,7 +285,7 @@ export class JobController extends BaseController {
 
   async getClientJobs(req: AuthenticatedRequest, res: Response): Promise<void> {
     try {
-      const { clientUid } = req.params;
+      const clientUid = String(req.params.clientUid);
       if (!req.user) {
         return this.sendUnauthorized(res, 'Authentication required');
       }
@@ -305,7 +305,7 @@ export class JobController extends BaseController {
         return this.sendUnauthorized(res, 'Authentication required');
       }
 
-      const { id } = req.params;
+      const id = String(req.params.id);
       const db = admin.firestore();
       const jobDoc = await db.collection('jobs').doc(id).get();
       
@@ -341,7 +341,7 @@ export class JobController extends BaseController {
         return this.sendUnauthorized(res, 'Authentication required');
       }
 
-      const { id } = req.params;
+      const id = String(req.params.id);
       const db = admin.firestore();
       
       const jobRef = db.collection('jobs').doc(id);
@@ -405,7 +405,7 @@ export class JobController extends BaseController {
       if (!req.user) {
         return this.sendUnauthorized(res, 'Authentication required');
       }
-      const { id } = req.params;
+      const id = String(req.params.id);
       await this.jobService.updateTrackingState(id, req.user.uid, 'en_route');
       this.sendSuccess(res, 'Tracking started');
     } catch (error) {
@@ -418,7 +418,7 @@ export class JobController extends BaseController {
       if (!req.user) {
         return this.sendUnauthorized(res, 'Authentication required');
       }
-      const { id } = req.params;
+      const id = String(req.params.id);
       await this.jobService.updateTrackingState(id, req.user.uid, 'arrived');
       this.sendSuccess(res, 'Artisan arrived');
     } catch (error) {
@@ -431,7 +431,7 @@ export class JobController extends BaseController {
       if (!req.user) {
         return this.sendUnauthorized(res, 'Authentication required');
       }
-      const { id } = req.params;
+      const id = String(req.params.id);
       const { reason } = req.body;
       
       if (!reason) {

@@ -34,7 +34,7 @@ export class ProformaController extends BaseController {
       if (!req.user || req.user.role !== 'artisan') {
         return this.sendUnauthorized(res, 'Only artisans can upload proforma invoices');
       }
-      const { jobId } = req.params;
+      const jobId = String(req.params.jobId);
       await this.proformaService.assertCanSubmit(req.user.uid, jobId);
       const { path, filename } = await uploadFile(
         req,
@@ -66,7 +66,7 @@ export class ProformaController extends BaseController {
         return this.sendUnauthorized(res, 'Authentication required');
       }
 
-      const { jobId } = req.params;
+      const jobId = String(req.params.jobId);
       const isAdmin = Boolean(process.env.ADMIN_UID && req.user.uid === process.env.ADMIN_UID);
       
       const invoices = await this.proformaService.getJobProformas(jobId, req.user.uid, isAdmin);

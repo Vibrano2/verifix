@@ -25,7 +25,7 @@ export class RatingController extends BaseController {
         return this.sendUnauthorized(res, 'Authentication required');
       }
 
-      const { id: jobId } = req.params;
+      const jobId = String(req.params.id);
       const { artisan_uid, score, review } = req.body;
 
       const rating = await this.ratingService.submitRating({
@@ -50,7 +50,7 @@ export class RatingController extends BaseController {
    */
   async getArtisanRatings(req: AuthenticatedRequest, res: Response): Promise<void> {
     try {
-      const { uid } = req.params;
+      const uid = String(req.params.uid);
 
       const ratings = await this.ratingService.getArtisanRatings(uid);
 
@@ -68,7 +68,7 @@ export class RatingController extends BaseController {
    */
   async getRatingStats(req: AuthenticatedRequest, res: Response): Promise<void> {
     try {
-      const { uid } = req.params;
+      const uid = String(req.params.uid);
 
       const stats = await this.ratingService.getArtisanRatingStats(uid);
 
@@ -83,7 +83,7 @@ export class RatingController extends BaseController {
    */
   async getJobRating(req: AuthenticatedRequest, res: Response): Promise<void> {
     try {
-      const { id: jobId } = req.params;
+      const jobId = String(req.params.id);
 
       const rating = await this.ratingService.getRatingForJob(jobId);
 

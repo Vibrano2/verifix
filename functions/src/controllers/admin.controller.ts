@@ -47,7 +47,7 @@ export class AdminController extends BaseController {
    */
   async verifyArtisan(req: AuthenticatedRequest, res: Response): Promise<void> {
     try {
-      const { uid } = req.params;
+      const uid = String(req.params.uid);
 
       await this.adminService.verifyArtisan(uid);
 
@@ -64,7 +64,7 @@ export class AdminController extends BaseController {
    */
   async rejectArtisan(req: AuthenticatedRequest, res: Response): Promise<void> {
     try {
-      const { uid } = req.params;
+      const uid = String(req.params.uid);
       const { reason } = req.body;
 
       await this.adminService.rejectArtisan(uid, reason);
@@ -127,7 +127,7 @@ export class AdminController extends BaseController {
 
   async approveProforma(req: AuthenticatedRequest, res: Response): Promise<void> {
     try {
-      const { id } = req.params;
+      const id = String(req.params.id);
       const { notes, supplier_recipient_code } = req.body;
       await this.proformaService.approveProforma(id, supplier_recipient_code, notes);
       this.sendSuccess(res, 'Proforma invoice approved successfully');
@@ -138,7 +138,7 @@ export class AdminController extends BaseController {
 
   async rejectProforma(req: AuthenticatedRequest, res: Response): Promise<void> {
     try {
-      const { id } = req.params;
+      const id = String(req.params.id);
       const { reason } = req.body;
       if (!reason) {
         this.sendBadRequest(res, 'Rejection reason is required');

@@ -75,7 +75,7 @@ export async function uploadFile(
         return;
       }
       fileSeen = true;
-      originalFilename = info.filename;
+      originalFilename = info.filename ?? '';
       if (!allowedTypes.includes(info.mimeType as AllowedUploadType)) {
         stream.resume();
         fail(new Error(`Invalid file type. Allowed types: ${allowedTypes.join(', ')}`));

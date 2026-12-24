@@ -68,7 +68,7 @@ export class ArtisanController extends BaseController {
 
   async updateAvailability(req: AuthenticatedRequest, res: Response): Promise<void> {
     try {
-      const { uid } = req.params;
+      const uid = String(req.params.uid);
       const available = req.body.available ?? req.body.is_available;
 
       await this.artisanService.updateAvailability(uid, available);
@@ -80,7 +80,7 @@ export class ArtisanController extends BaseController {
 
   async updateProfile(req: AuthenticatedRequest, res: Response): Promise<void> {
     try {
-      const { uid } = req.params;
+      const uid = String(req.params.uid);
       const updates = req.body;
 
       const artisan = await this.artisanService.updateProfile(uid, updates);
@@ -92,7 +92,7 @@ export class ArtisanController extends BaseController {
 
   async addWorkPhoto(req: AuthenticatedRequest, res: Response): Promise<void> {
     try {
-      const { uid } = req.params;
+      const uid = String(req.params.uid);
       const { url, filename } = await uploadFile(req, `artisan_photos/${uid}`, {
         maxSizeBytes: 5 * 1024 * 1024,
         allowedTypes: ['image/jpeg', 'image/png', 'image/webp'],
@@ -117,7 +117,7 @@ export class ArtisanController extends BaseController {
 
   async uploadIDDocument(req: AuthenticatedRequest, res: Response): Promise<void> {
     try {
-      const { uid } = req.params;
+      const uid = String(req.params.uid);
       const { path, filename } = await uploadFile(req, `id_documents/${uid}`, {
         maxSizeBytes: 10 * 1024 * 1024,
         allowedTypes: ['image/jpeg', 'image/png', 'application/pdf'],
@@ -142,7 +142,7 @@ export class ArtisanController extends BaseController {
 
   async getProfile(req: AuthenticatedRequest, res: Response): Promise<void> {
     try {
-      const { uid } = req.params;
+      const uid = String(req.params.uid);
       const adminUid = process.env.ADMIN_UID;
       const isAdmin = Boolean(adminUid && req.user?.uid === adminUid);
       const profile = await this.artisanService.getProfile(uid, req.user?.uid, isAdmin);
@@ -154,7 +154,7 @@ export class ArtisanController extends BaseController {
 
   async getDashboard(req: AuthenticatedRequest, res: Response): Promise<void> {
     try {
-      const { uid } = req.params;
+      const uid = String(req.params.uid);
       const dashboard = await this.artisanService.getDashboard(uid);
       this.sendSuccess(res, 'Dashboard data fetched successfully', dashboard);
     } catch (error) {

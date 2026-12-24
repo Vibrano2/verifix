@@ -18,7 +18,7 @@ export class ChatController extends BaseController {
         return this.sendUnauthorized(res, 'Authentication required');
       }
 
-      const { matchId } = req.params;
+      const matchId = String(req.params.matchId);
       if (!matchId) return this.sendBadRequest(res, 'Match ID is required');
 
       const matchDoc = await admin.firestore().collection('matches').doc(matchId).get();
@@ -44,7 +44,7 @@ export class ChatController extends BaseController {
         return this.sendUnauthorized(res, 'Authentication required');
       }
 
-      const { matchId } = req.params;
+      const matchId = String(req.params.matchId);
       if (!matchId) return this.sendBadRequest(res, 'Match ID is required');
 
       const matchDoc = await admin.firestore().collection('matches').doc(matchId).get();
