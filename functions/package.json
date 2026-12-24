@@ -5,7 +5,7 @@
   "scripts": {
     "build": "esbuild src/index.ts --bundle --platform=node --target=node20 --outdir=lib --external:firebase-functions --external:firebase-admin --external:express --external:cors",
     "test": "jest",
-    "test:rules": "firebase emulators:exec --project demo-verifix --only firestore \"jest --runInBand --runTestsByPath rules-tests/firestore.rules.test.ts\"",
+    "test:rules": "firebase emulators:exec --project demo-verifix --only firestore \"jest --runInBand --testMatch '**/rules-tests/**/*.test.ts' --runTestsByPath rules-tests/firestore.rules.test.ts\"",
     "typecheck": "tsc --noEmit",
     "check": "npm run typecheck && npm run build && npm test -- --runInBand",
     "serve": "npm run build && firebase emulators:start --only functions",
