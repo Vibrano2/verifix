@@ -197,10 +197,15 @@ export class ProformaService extends BaseService {
         .slice(0, 40)}`;
 
       await this.db.runTransaction(async transaction => {
-        const [freshProforma, freshPayment] = await Promise.all([
+        const jobRef = this.db.collection('jobs').doc(proformaData.job_id);
+        const [freshProforma, freshPayment, freshJob] = await Promise.all([
           transaction.get(docRef),
-          transaction.get(txRef)
+          transaction.get(txRef),
+          transaction.get(jobRef)
         ]);
+        if (freshJob.data()?.openDisputeId) {
+          throw new Error('DISPUTE_FROZEN: Escrow is frozen while a dispute is open');
+        }
         const invoice = freshProforma.data();
         const payment = freshPayment.data();
         if (!invoice || invoice.status !== 'pending') {

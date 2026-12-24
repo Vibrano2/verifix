@@ -94,6 +94,9 @@ export class RefundService {
       if (match.artisan_responded_at) {
         throw new Error('Refund is no longer eligible: The artisan responded');
       }
+      if (job?.openDisputeId) {
+        throw new Error('DISPUTE_FROZEN: Escrow is frozen while a dispute is open');
+      }
       if (!job || payment.job_id !== jobId || payment.client_uid !== clientUid
         || payment.artisan_uid !== artisanUid || match.job_id !== jobId) {
         throw new Error('Refund resources are inconsistent');

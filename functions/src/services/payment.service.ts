@@ -577,6 +577,9 @@ export class PaymentService extends BaseService {
       const match = matchDoc.data();
       const payment = paymentDoc.data();
       if (!job) throw new Error('Job not found');
+      if (job.openDisputeId) {
+        throw new Error('DISPUTE_FROZEN: Escrow is frozen while a dispute is open');
+      }
       if (job.client_uid !== clientUid) {
         throw new Error('Forbidden: Only the client who posted this job can mark it complete');
       }

@@ -80,7 +80,10 @@ service cloud.firestore {
     }
 
     match /disputes/{disputeId} {
-      allow read: if owns(resource.data.raised_by_uid);
+      // Participants only (legacy raised_by_uid plus ported client/artisan).
+      allow read: if owns(resource.data.raised_by_uid)
+        || owns(resource.data.client_uid)
+        || owns(resource.data.artisan_uid);
       allow write: if false;
     }
 
@@ -91,6 +94,43 @@ service cloud.firestore {
         && request.resource.data.read == true;
       allow create, delete: if false;
     }
+
+
+    // --- Ported Artiva feature collections ---
+    // All access goes through the API (Admin SDK bypasses rules); clients
+    // get no direct read/write. Listed explicitly so new collections are
+    // private by default and auditable, ahead of the catch-all deny below.
+    match /notificationLog/{docId} { allow read, write: if false; }
+    match /favorites/{docId} { allow read, write: if false; }
+    match /referralCodes/{docId} { allow read, write: if false; }
+    match /recurringPlans/{docId} { allow read, write: if false; }
+    match /quotes/{docId} { allow read, write: if false; }
+    match /quoteInvites/{docId} { allow read, write: if false; }
+    match /promoCodes/{docId} { allow read, write: if false; }
+    match /promoHolds/{docId} { allow read, write: if false; }
+    match /promoRedemptions/{docId} { allow read, write: if false; }
+    match /promoUserUsage/{docId} { allow read, write: if false; }
+    match /firstJobPromoClaims/{docId} { allow read, write: if false; }
+    match /wallets/{docId} { allow read, write: if false; }
+    match /walletLots/{docId} { allow read, write: if false; }
+    match /walletLedger/{docId} { allow read, write: if false; }
+    match /walletReservations/{docId} { allow read, write: if false; }
+    match /catalogueServices/{docId} { allow read, write: if false; }
+    match /catalogueInvites/{docId} { allow read, write: if false; }
+    match /artisanSlugs/{docId} { allow read, write: if false; }
+    match /profileViewDedupe/{docId} { allow read, write: if false; }
+    match /trustRecords/{docId} { allow read, write: if false; }
+    match /trustAuditLog/{docId} { allow read, write: if false; }
+    match /emergencyContacts/{docId} { allow read, write: if false; }
+    match /jobShareLinks/{docId} { allow read, write: if false; }
+    match /safetyShareLinkViews/{docId} { allow read, write: if false; }
+    match /safetyIncidents/{docId} { allow read, write: if false; }
+    match /safetyReports/{docId} { allow read, write: if false; }
+    match /safetyJobs/{docId} { allow read, write: if false; }
+    match /safetyAuditLog/{docId} { allow read, write: if false; }
+    match /userBlocks/{docId} { allow read, write: if false; }
+    match /jobLocations/{docId} { allow read, write: if false; }
+    match /uploads/{docId} { allow read, write: if false; }
 
     match /{document=**} {
       allow read, write: if false;

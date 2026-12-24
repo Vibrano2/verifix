@@ -6,9 +6,9 @@ import { defineSecret } from 'firebase-functions/params';
 import { onRequest } from 'firebase-functions/v2/https';
 import { onSchedule } from 'firebase-functions/v2/scheduler';
 import { swaggerSpec } from './docs/swagger.config';
-import { 
-  rateLimit, 
-  securityHeaders, 
+import {
+  rateLimit,
+  securityHeaders,
   monitorIP,
   requestId,
   validateContentType
@@ -17,6 +17,7 @@ import { ndprMaskingMiddleware } from './middleware/ndprMasking';
 import { initializeEncryption } from './utils/encryption';
 import { Logger } from './utils/logger';
 import { RefundService } from './services/refund.service';
+import { PaymentService } from './services/payment.service';
 import authRoutes from './routes/auth';
 import artisanRoutes from './routes/artisan';
 import jobRoutes from './routes/job';
@@ -25,9 +26,52 @@ import adminRoutes from './routes/admin';
 import chatRoutes from './routes/chat';
 import proformaRoutes from './routes/proforma';
 
+// --- Ported Artiva feature layer (src/artiva) ---
+import { artivaErrorHandler, asyncHandler } from './artiva/errors';
+import { requireAuth } from './artiva/auth';
+import { isAdminUser } from './artiva/helpers';
+import { EscrowService } from './artiva/services/escrow';
+import { PaystackService } from './artiva/services/paystack';
+import { DisputeService } from './artiva/services/disputes';
+import { CronService } from './artiva/services/cron';
+import * as PublicProfiles from './artiva/services/publicProfiles';
+import artivaAuthRoutes from './artiva/routes/auth';
+import artivaArtisanRoutes from './artiva/routes/artisans';
+import artivaJobRoutes from './artiva/routes/jobs';
+import { jobQuotesRouter, quotesRouter } from './artiva/routes/quotes';
+import artivaPaymentRoutes from './artiva/routes/payments';
+import artivaProformaRoutes from './artiva/routes/proforma';
+import artivaChatRoutes from './artiva/routes/chat';
+import artivaAdminRoutes from './artiva/routes/admin';
+import artivaCronRoutes from './artiva/routes/cron';
+import artivaNotificationRoutes from './artiva/routes/notifications';
+import artivaDisputeRoutes from './artiva/routes/disputes';
+import artivaClientRoutes from './artiva/routes/clients';
+import artivaFavoriteRoutes from './artiva/routes/favorites';
+import artivaReferralRoutes from './artiva/routes/referrals';
+import artivaRecurringRoutes from './artiva/routes/recurring';
+import artivaWalletRoutes from './artiva/routes/wallet';
+import artivaPromoRoutes from './artiva/routes/promos';
+import artivaCatalogueRoutes from './artiva/routes/catalogue';
+import artivaPublicRoutes from './artiva/routes/public';
+import artivaSafetyRoutes from './artiva/routes/safety';
+
 const paystackSecret = defineSecret('PAYSTACK_SECRET_KEY');
 const encryptionSecret = defineSecret('ENCRYPTION_KEY');
 const adminUidSecret = defineSecret('ADMIN_UID');
+const whatsappTokenSecret = defineSecret('WHATSAPP_ACCESS_TOKEN');
+const whatsappVerifySecret = defineSecret('WHATSAPP_VERIFY_TOKEN');
+const whatsappAppSecret = defineSecret('WHATSAPP_APP_SECRET');
+const cronSecret = defineSecret('CRON_SECRET');
+const fileLinkSecret = defineSecret('FILE_LINK_SECRET');
+const safetyLinkSecret = defineSecret('SAFETY_LINK_SECRET');
+const safetyCodeSecret = defineSecret('SAFETY_CODE_SECRET');
+
+const ALL_SECRETS = [
+  paystackSecret, encryptionSecret, adminUidSecret,
+  whatsappTokenSecret, whatsappVerifySecret, whatsappAppSecret,
+  cronSecret, fileLinkSecret, safetyLinkSecret, safetyCodeSecret,
+];
 
 const app = express();
 app.disable('x-powered-by');
@@ -39,8 +83,11 @@ const productionOrigins = [
   'https://artiva-f24a8.web.app',
   'https://artiva-f24a8.firebaseapp.com',
 ];
-const configuredOrigins = (process.env.ALLOWED_ORIGINS || '')
-  .split(',')
+const configuredOrigins = [
+  ...(process.env.ALLOWED_ORIGINS || '').split(','),
+  ...(process.env.CORS_ORIGINS || '').split(','),
+  ...(process.env.FRONTEND_URL ? [process.env.FRONTEND_URL] : []),
+]
   .map(origin => origin.trim())
   .filter(Boolean);
 const developmentOrigins = process.env.FUNCTIONS_EMULATOR === 'true'
@@ -65,7 +112,9 @@ app.use(securityHeaders);
 app.use(monitorIP);
 const standardRateLimit = rateLimit(100, 15 * 60 * 1000);
 app.use((req, res, next) => {
-  if (req.path.endsWith('/payments/webhook')) return next();
+  if (req.path.endsWith('/payments/webhook')
+    || req.path === '/paystackWebhook'
+    || req.path.endsWith('/notifications/whatsapp/webhook')) return next();
   return standardRateLimit(req, res, next);
 });
 
@@ -93,6 +142,103 @@ if (process.env.FUNCTIONS_EMULATOR === 'true' || process.env.ENABLE_API_DOCS ===
   app.use(['/api/docs', '/docs'], swaggerUi.serve, swaggerUi.setup(swaggerSpec));
 }
 
+app.get(['/api/health', '/health'], (_req, res) => {
+  res.json({ status: 'healthy' });
+});
+
+/**
+ * Paystack webhook dispatch. Signature always verified (fail closed).
+ * charge.success goes to the ported escrow (promo/wallet claim + HELD);
+ * legacy Verifix transactions (random doc id, paystack_reference field)
+ * fall back to the original PaymentService. Transfer/refund events are
+ * handled by the original service (proforma/payout reconciliation).
+ */
+const paystackWebhook = asyncHandler(async (req: any, res: express.Response) => {
+  const signature = req.headers['x-paystack-signature'];
+  const rawBody = req.rawBody || Buffer.from(JSON.stringify(req.body || {}));
+  if (!PaystackService.verifyWebhookSignature(rawBody, signature)) {
+    Logger.warn('Invalid Paystack webhook signature rejected');
+    return res.status(401).json({ success: false, error: 'Invalid signature' });
+  }
+  const event = req.body || {};
+  const legacy = new PaymentService();
+  try {
+    if (event.event === 'charge.success' && event.data?.reference) {
+      try {
+        await EscrowService.markPaymentPaid(event.data.reference, event.data);
+      } catch (err: any) {
+        if (err?.code === 'PAYMENT_NOT_FOUND' || /not found/i.test(String(err?.message))) {
+          await legacy.handlePaymentSuccess(event.data);
+        } else {
+          // Ack so Paystack stops retrying; payment was NOT marked paid.
+          Logger.error(`Webhook charge.success not applied for ${event.data.reference}: ${err.message}`);
+          return res.status(200).json({ received: true, processed: false, error: err.code || 'PROCESSING_ERROR' });
+        }
+      }
+    } else if (['transfer.success', 'transfer.failed', 'transfer.reversed'].includes(event.event)) {
+      await legacy.handleTransferEvent(event.event, event.data);
+    } else if (['refund.pending', 'refund.processing', 'refund.processed', 'refund.failed'].includes(event.event)) {
+      await legacy.handleRefundEvent(event.event, event.data);
+    }
+  } catch (error: any) {
+    Logger.error('Webhook processing error', error);
+    return res.status(500).json({ error: 'Webhook processing failed' });
+  }
+  return res.status(200).json({ received: true, processed: true });
+});
+app.post('/api/payments/webhook', paystackWebhook);
+app.post('/paystackWebhook', paystackWebhook);
+
+/**
+ * Legacy dispute endpoint now opens a ported dispute (escrow freeze +
+ * admin release/refund/split resolution) instead of the old freeze-only
+ * record with no resolution path.
+ */
+app.post('/api/jobs/:id/dispute', requireAuth, asyncHandler(async (req: any, res: express.Response) => {
+  const body = req.body || {};
+  const dispute = await DisputeService.open({
+    jobId: req.params.id,
+    uid: req.user.uid,
+    isAdmin: isAdminUser(req.user),
+    body: {
+      category: body.category || 'other',
+      description: body.description || body.reason || '',
+      ...body,
+    },
+  });
+  return res.status(201).json({
+    success: true,
+    message: 'Dispute opened. Funds are frozen until review.',
+    data: { dispute },
+  });
+}));
+
+// Ported Artiva routers first (frontend contract); original Verifix routers
+// remain mounted after them as fallback for paths the port doesn't cover
+// (e.g. /api/auth/register/artisan, /api/admin/stats, /api/jobs/:id/notify-me).
+app.use('/api/auth', artivaAuthRoutes);
+app.use('/api/artisans', artivaArtisanRoutes);
+app.use('/api/jobs', artivaJobRoutes);
+app.use('/api/jobs', jobQuotesRouter);
+app.use('/api/quotes', quotesRouter);
+app.use('/api/payments', artivaPaymentRoutes);
+app.use(['/api/proforma', '/api/proformas'], artivaProformaRoutes);
+app.use('/api/chat', artivaChatRoutes);
+app.use('/api/admin', artivaAdminRoutes);
+app.use('/api/cron', artivaCronRoutes);
+app.use('/api/notifications', artivaNotificationRoutes);
+app.use('/api/disputes', artivaDisputeRoutes);
+app.use('/api/clients', artivaClientRoutes);
+app.use('/api/favorites', artivaFavoriteRoutes);
+app.use('/api/referrals', artivaReferralRoutes);
+app.use('/api/recurring-plans', artivaRecurringRoutes);
+app.use('/api/wallet', artivaWalletRoutes);
+app.use('/api/promos', artivaPromoRoutes);
+app.use('/api/catalogue', artivaCatalogueRoutes);
+app.use('/api/public', artivaPublicRoutes);
+app.use('/api/safety', artivaSafetyRoutes);
+
+// Original Verifix routers (fallback for uncovered paths).
 app.use('/api/auth', authRoutes);
 app.use('/api/artisans', artisanRoutes);
 app.use('/api/jobs', jobRoutes);
@@ -101,16 +247,53 @@ app.use('/api/admin', adminRoutes);
 app.use('/api/chat', chatRoutes);
 app.use(['/api/proforma', '/api/proformas'], proformaRoutes);
 
-app.get(['/api/health', '/health'], (_req, res) => {
-  res.json({ status: 'healthy' });
+// SEO endpoints for crawlers (hosting rewrites route bots here and everyone
+// else to the SPA; canonical URLs come from FRONTEND_URL).
+const seoHtml = (render: (req: any) => Promise<any>) =>
+  async (req: any, res: express.Response, next: express.NextFunction): Promise<void> => {
+    try {
+      const result = await render(req);
+      if (result.redirect) { res.redirect(result.status || 301, result.redirect); return; }
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.setHeader('Cache-Control', 'public, max-age=300');
+      res.status(result.status || 200).send(result.html);
+    } catch (err) { next(err); }
+  };
+app.get('/sitemap.xml', async (_req, res, next) => {
+  try {
+    res.setHeader('Content-Type', 'application/xml; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.send(await PublicProfiles.sitemapXml());
+  } catch (err) { next(err); }
+});
+app.get('/robots.txt', (_req, res) => {
+  res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+  res.send(PublicProfiles.robotsTxt());
+});
+app.get(['/seo/artisan/:slug', '/artisan/:slug'],
+  seoHtml((req) => PublicProfiles.renderArtisanHtml(req.params.slug)));
+app.get(['/seo/services/:trade/:city', '/services/:trade/:city'],
+  seoHtml((req) => PublicProfiles.renderLandingHtml(req.params.trade, req.params.city)));
+app.get(['/seo/catalogue/:slug', '/catalogue/:slug'],
+  seoHtml((req) => PublicProfiles.renderCatalogueHtml(req.params.slug)));
+
+app.use((req, res) => {
+  res.status(404).json({
+    success: false, status: 404,
+    error: `Cannot ${req.method} ${req.path}`,
+    message: `Cannot ${req.method} ${req.path}`,
+    code: 'NOT_FOUND',
+  });
 });
 
-export const api = onRequest({ 
-  cors: false, 
-  timeoutSeconds: 60, 
+app.use(artivaErrorHandler);
+
+export const api = onRequest({
+  cors: false,
+  timeoutSeconds: 60,
   memory: '512MiB',
   invoker: 'public',
-  secrets: [paystackSecret, encryptionSecret, adminUidSecret]
+  secrets: ALL_SECRETS
 }, app);
 
 export const processNoResponseRefundsScheduler = onSchedule({
@@ -121,3 +304,58 @@ export const processNoResponseRefundsScheduler = onSchedule({
   const refundService = new RefundService();
   await refundService.processNoResponseRefunds();
 });
+
+// --- Ported Artiva background tasks (Firebase scheduled functions) ---
+
+const SCHEDULER_SECRETS = [
+  paystackSecret, whatsappTokenSecret, fileLinkSecret,
+  safetyLinkSecret, safetyCodeSecret,
+];
+
+export const artivaFiveMinuteTasks = onSchedule({
+  schedule: 'every 5 minutes',
+  secrets: SCHEDULER_SECRETS,
+  timeoutSeconds: 300,
+}, async () => {
+  const tasks: Array<[string, () => Promise<unknown>]> = [
+    ['noResponse', () => CronService.checkNoResponseTimers()],
+    ['scheduling', () => CronService.runSchedulingTasks()],
+    ['quotes', () => CronService.runQuoteTasks()],
+    ['walletPromo', () => CronService.runWalletPromoTasks()],
+    ['catalogue', () => CronService.runCatalogueTasks()],
+  ];
+  for (const [name, run] of tasks) {
+    try {
+      await run();
+    } catch (error) {
+      Logger.error(`Artiva cron task ${name} failed`, error);
+    }
+  }
+});
+
+export const artivaSafetyTasks = onSchedule({
+  schedule: 'every 15 minutes',
+  secrets: SCHEDULER_SECRETS,
+  timeoutSeconds: 300,
+}, async () => {
+  await CronService.runSafetyTasks();
+});
+
+export const artivaDailyMaintenance = onSchedule({
+  schedule: '0 2 * * *',
+  timeZone: 'Africa/Lagos',
+  secrets: SCHEDULER_SECRETS,
+  timeoutSeconds: 300,
+}, async () => {
+  await CronService.runDailyMaintenance();
+});
+
+export const artivaTrustRecompute = onSchedule({
+  schedule: '15 3 * * *',
+  timeZone: 'Africa/Lagos',
+  secrets: SCHEDULER_SECRETS,
+  timeoutSeconds: 540,
+}, async () => {
+  await CronService.runTrustTasks();
+});
+
